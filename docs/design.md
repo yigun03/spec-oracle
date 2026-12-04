@@ -1,0 +1,733 @@
+# 설계 문서 — SpecOracle
+
+> 요구사항은 `docs/requirements.md` 참고. 이 문서의 `R#`, `N#` 표기는 요구사항 ID다.
+
+## 1. 아키텍처 개요
+
+```
+┌──────────────────────────── Browser (React) ─────────────────────────────┐
+│ 지표 헤더 │ 에이전트 표시 │ 코드 지도 │ 판정 장면 │ 뮤턴트 아레나 │ 로그 │ 버그 │
+└────────────────────────────────▲─────────────────────────────────────────┘
+                                 │ WebSocket (이벤트 스트림)
+┌────────────────────────────────┴─────────────────────────────────────────┐
+│                          FastAPI 서버 (server/)                           │
+└───────────────┬──────────────────────────────────▲───────────────────────┘
+                │ start                             │ emit(event)
+┌───────────────▼──────────────────────────────────┴───────────────────────┐
+│                       Orchestrator (agent/orchestrator.py)                │
+│   단계 순서 · 종료 조건 · 예산 · 판정 요청 중계                              │
+│                                                                          │
+│   ┌──────────────┐     ┌──────────────┐  request_verdict  ┌────────────┐ │
+│   │ 🔍 SpecAgent  │────▶│ 🧪 TestAgent  │─────────────────▶│ ⚖️ Judge    │ │
+│   │  블랙박스      │ 스펙 │  화이트박스    │◀─────────────────│  판정       │ │
+│   └──────┬───────┘     └──────┬───────┘      verdict      └─────┬──────┘ │
+│          │ 공개 인터페이스 뷰만  │ 구현+커버리지+스펙              │ 전부     │
+│   ┌──────▼─────────────────────▼─────────────────────────────────▼──────┐ │
+│   │ ToolRegistry: 역할별 도구 세트 (정보 장벽은 여기서 강제)               │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│   RunState · SpecStore · EventBus → JSONL 런 로그                          │
+└───────────────┬──────────────────────────────────────────────────────────┘
+                │ subprocess (timeout)
+┌───────────────▼──────────────────────────────────────────────────────────┐
+│   샌드박스: runs/{run_id}/workspace/ (대상 복사본 + venv + tests/generated) │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+**설계 원칙**
+1. **에이전트 루프는 직접 구현한다.** 프레임워크 없이 LLM의 function calling(tool use)으로 루프를 짠다. LLM 호출은 공급자 중립 `LLMClient`를 거친다(§7.1). 세 에이전트는 같은 `AgentLoop` 클래스를 쓰고, 역할(`AgentRole`)에 따라 시스템 프롬프트와 도구 세트만 다르다.
+2. **경계는 도구로 강제한다.** "구현을 보지 마라"를 프롬프트로만 말하지 않는다. 스펙 에이전트에게는 구현을 읽는 도구 자체를 주지 않는다.
+3. **판단은 LLM, 규칙은 코드.** (3장)
+4. **모든 것은 이벤트다.** 상태 변화는 전부 이벤트로 발행하고 JSONL로 저장한다. 리플레이는 이 로그를 다시 흘려보내는 것이다.
+5. **에이전트 코어는 UI와 독립적이다.** CLI로도 돌아간다.
+
+## 2. 에이전트 구성과 정보 장벽
+
+| 에이전트 | 목적 | 볼 수 있는 것 | 볼 수 없는 것 | 산출물 |
+|---|---|---|---|---|
+| 🔍 SpecAgent | 의도된 동작 명세 | 공개 인터페이스 뷰(시그니처, 타입 힌트, 독스트링, 클래스 구조), 요구사항 문서, 설계·지시 문서, README, `docs/` | 함수 본문, 커버리지, 테스트 결과 | `specs/<module>.json` |
+| 🧪 TestAgent | 테스트 작성·실행·보완 | 구현 소스, 커버리지, 스펙, 테스트 결과, 판정 결과 | (제한 없음) | `tests/generated/**` |
+| ⚖️ Judge | 스펙 연결 테스트 실패 판정 | 스펙 항목과 근거, 원문 문서, 테스트 코드, 실패 출력, 구현 소스 | — | 판정 (Verdict) |
+
+**공개 인터페이스 뷰 생성 (R2.4)**: `analyzer.public_view(module)`가 AST에서 함수·메서드 본문을 `...`로 치환하고 독스트링만 남긴 소스를 만든다. 모듈 상수, 클래스 속성 선언, 타입 정의는 남긴다(인터페이스의 일부이기 때문). private 함수(`_`로 시작)는 기본적으로 제외한다.
+
+**누수 점검**: SpecAgent의 모든 도구 출력은 반환 전에 `assert_no_implementation(text)`로 검사한다. 원본 소스의 함수 본문 라인이 포함되어 있으면 오류를 기록하고 해당 출력을 차단한다. 비교는 공백을 정규화한 라인 단위로 하되, `return result`, `pass`처럼 짧고 흔한 라인 때문에 정상 문서가 막히지 않도록 정규화 후 `SO_LEAK_MIN_LINE_CHARS`(기본 20자) 이상인 본문 라인만 대상으로 한다. 짧은 라인이라도 본문과 연속 3줄 이상 일치하면 차단한다. 이 함수는 단위 테스트로 검증한다.
+
+### 2.1 요구사항 문서와 근거 순위 (R3.6~R3.10)
+
+> 범위 원칙: 이 기능은 SpecAgent의 입력과 스펙 형식만 넓힌다. 에이전트 구성, 루프, 판정 흐름은 그대로다.
+
+**문서 탐지** (`agent/docs_index.py`의 `discover()`):
+
+| 종류 | 패턴 (`.md`만, `requirements.txt`는 제외) | 순위 |
+|---|---|---|
+| requirements | `requirements.md`, `REQUIREMENTS.md`, `SPEC*.md`, `docs/**/requirements*.md`, `.kiro/specs/**/requirements.md` | 1 |
+| design | `design.md`, `docs/**/design*.md` | 2 |
+| agent_instructions | `CLAUDE.md`, `AGENTS.md`, `prompts/**/*.md` | 2 |
+| readme | `README*.md` | 3 |
+| docs | 그 밖의 `docs/**/*.md` | 3 |
+| docstring | 공개 인터페이스 뷰의 독스트링 | 4 |
+| signature | 함수명, 타입 힌트 | 5 |
+
+**왜 요구사항이 독스트링보다 위인가**: AI가 만든 프로젝트에서 독스트링은 AI가 코드와 함께 쓴 것이라, 코드의 버그를 그대로 설명하고 있을 수 있다. 요구사항 문서는 구현 전에 사람이 쓴 것이다.
+
+**요구사항 ID 추출**: `list_requirements` 도구가 정규식(`SO_REQ_ID_PATTERNS`, 기본 `R\d+(\.\d+)*`, `REQ-\d+`, `FR-\d+`)으로 ID와 해당 문장을 뽑는다. EARS 문장(`WHEN ... SHALL`)이면 표시한다. ID가 없는 문서는 헤더 경로를 ID로 쓴다 (예: `requirements.md#할인-규칙`). 이 도구는 추출만 한다. 어떤 요구사항이 어떤 함수에 해당하는지는 SpecAgent가 판단한다.
+
+**설계 문서의 코드 블록**: design.md 등에 의사코드가 있을 수 있다. 의도를 담은 것으로 보고 허용하되, `assert_no_implementation()`이 실제 소스와 일치하는 라인은 여전히 차단한다.
+
+**문서 불일치**: 같은 대상에 대해 문서끼리 다른 말을 하면 SpecAgent는 순위가 높은 문서를 기준으로 항목을 만들고, 다른 문서의 인용을 `conflicts`에 기록한다. 이는 리포트의 "문서 불일치" 목록이 된다. AI로 만든 프로젝트에서는 요구사항과 독스트링이 어긋나는 일이 흔하므로, 이것 자체가 유용한 발견이다.
+
+**요구사항 문서가 없을 때**: 순위 3~5만으로 동작한다 (R3.10).
+
+## 3. 자율성 원칙 (R16)
+
+| LLM이 정한다 | 시스템 코드가 정한다 |
+|---|---|
+| 어느 모듈·함수부터 볼지 | 단계 순서 (SPEC → TEST → MUTATION → ...) |
+| 어떤 도구를 쓸지 | 역할별 도구 세트, 정보 장벽 |
+| 예시/속성/메타모픽/특성화 중 어떤 테스트를 쓸지 | 쓰기 경로 제한 |
+| 스펙 항목의 내용과 확신도 | 근거 없는 스펙 항목 거부 |
+| 실패 시 판정을 요청할지, 특성화 테스트를 고칠지 | 실패 중인 스펙 연결 테스트 수정 시 `TEST_ERROR` 판정 요구 |
+| 판정 결과와 근거 | 판정에 근거 인용이 있는지 형식 검증 |
+| 언제 작업이 충분한지 (`finish`) | 종료 조건, 예산 상한 |
+
+**하지 말 것**: `for func in functions: generate_test(func)` 같은 고정 순회. 우선순위 점수는 계산해서 **참고 정보로 제공**하지만, 무엇을 할지는 에이전트가 고른다.
+
+## 4. 기술 스택
+
+| 영역 | 선택 | 이유 |
+|---|---|---|
+| 언어 | Python 3.11+ | 대상도 Python, AST 활용 |
+| LLM | Gemini API (`google-genai`), **무료 등급** | function calling. 비용 0. 모델명은 `.env`, 역할별 override 가능. `LLMClient` 인터페이스 뒤에 두어 교체 가능 (§7.1, §16.1) |
+| 테스트 | pytest + `--junitxml`, Hypothesis | 예시·속성·메타모픽 테스트 |
+| 커버리지 | coverage.py (`branch = True`, `dynamic_context = test_function`, `coverage json`) | 라인·브랜치·함수 단위. 동적 컨텍스트로 라인별 관련 테스트를 알아내 뮤테이션 때 사용 (§12) |
+| 뮤테이션 | 자체 구현 경량 엔진 (AST) | 이벤트를 세밀하게 발행, 외부 CLI 변화 영향 없음 |
+| 서버 | FastAPI + uvicorn + WebSocket | |
+| 데이터 모델 | Pydantic v2 | 스펙, 이벤트, 도구 입출력 검증 |
+| 프론트엔드 | React + Vite + TypeScript | localhost에서 WebSocket만 받는 단일 페이지라 서버 렌더링이 필요 없음. 화면 디자인은 frontend-design 스킬 활용 |
+| 시각화 | D3 (트리맵), Framer Motion | |
+| 품질 | ruff, pytest | |
+
+## 5. 디렉토리 구조
+
+```
+spec-oracle/
+├── CLAUDE.md
+├── README.md
+├── .env.example
+├── pyproject.toml
+├── docs/
+│   ├── requirements.md
+│   ├── design.md
+│   └── tasks.md
+├── agent/
+│   ├── config.py
+│   ├── orchestrator.py      # 단계 진행, 종료 조건, 판정 중계, 모드 분기
+│   ├── loop.py              # AgentLoop (역할 공통)
+│   ├── roles.py             # AgentRole 정의: 프롬프트, 도구 세트, 최대 이터레이션
+│   ├── llm.py               # LLMClient 인터페이스, GeminiClient, ScriptedLLM, 캐시·한도·재시도·로그 (§7.1)
+│   ├── state.py             # RunState
+│   ├── spec_store.py        # 스펙 저장·조회·검증 (Pydantic)
+│   ├── docs_index.py        # 문서 탐지·순위, 요구사항 ID 추출 (§2.1)
+│   ├── events.py            # 이벤트 모델, EventBus, JSONL
+│   ├── prompts/
+│   │   ├── spec_agent.md
+│   │   ├── test_agent.md
+│   │   ├── judge.md
+│   │   └── single_agent.md  # 비교 실험용 단일 모드
+│   ├── tools/
+│   │   ├── registry.py      # 역할별 도구 등록, 스키마, 디스패치
+│   │   ├── fs.py            # safe_path, read_file, write_test_file
+│   │   ├── analyzer.py      # analyze_project, public_view, get_function_context
+│   │   ├── spec_tools.py    # list_interfaces, read_interface, read_docs, submit_spec
+│   │   ├── runner.py        # run_tests (+ Hypothesis 반례 파싱)
+│   │   ├── coverage.py      # get_coverage
+│   │   ├── verdict.py       # request_verdict, submit_verdict
+│   │   ├── mutation.py      # 뮤테이션 엔진, run_mutation
+│   │   └── report.py        # finish
+│   ├── sandbox.py
+│   └── cli.py
+├── server/
+│   ├── main.py
+│   └── runs.py              # 런 관리, 리플레이
+├── web/src/
+│   ├── App.tsx
+│   ├── hooks/useRunStream.ts
+│   ├── store/runStore.ts    # 이벤트 리듀서
+│   └── components/
+│       ├── MetricsHeader.tsx
+│       ├── AgentIndicator.tsx
+│       ├── CodeMap.tsx
+│       ├── VerdictScene.tsx
+│       ├── PropertyCounter.tsx
+│       ├── MutantArena.tsx
+│       ├── AgentLog.tsx
+│       ├── BugCards.tsx
+│       └── FunctionDetail.tsx
+├── demo_targets/shopcalc/
+│   ├── docs/requirements.md # 요구사항 (EARS, ID 포함) — 1순위 근거
+│   ├── README.md            # Claude Code가 생성
+│   ├── shopcalc/...
+│   └── BUGS.md              # 정답지 (샌드박스 복사 금지)
+├── experiments/
+│   └── compare_modes.py     # 분리 vs 단일 비교 (R17)
+├── runs/                    # gitignore
+└── tests/                   # SpecOracle 자체 테스트
+```
+
+샌드박스 안의 생성물:
+```
+runs/{run_id}/workspace/
+├── specs/<module>.json
+└── tests/generated/
+    ├── conftest.py          # 시스템이 작성: xfail.json을 읽어 마킹 (§10)
+    ├── xfail.json           # 시스템이 작성: {test_id: {reason, strict}}
+    ├── strategies.py        # TestAgent가 작성하는 공용 Hypothesis 전략
+    ├── example/
+    ├── property/
+    ├── metamorphic/
+    └── characterization/
+```
+
+## 6. 오케스트레이션과 단계
+
+```
+SETUP ─▶ ANALYZE ─▶ SPEC ─▶ TEST_LOOP ─────────▶ MUTATION ─▶ HARDEN ─▶ REPORT ─▶ DONE
+                     🔍      🧪 ⇄ ⚖️ (필요할 때)      (엔진)       🧪
+```
+
+| 단계 | 담당 | 내용 |
+|---|---|---|
+| SETUP | 시스템 | 복사, venv, 의존성 설치, baseline 측정 |
+| ANALYZE | 시스템 | AST 분석, 공개 인터페이스 뷰, 코드 지도 데이터 |
+| SPEC | SpecAgent | 모듈을 스스로 골라 읽고 함수별 스펙 제출. 모든 공개 함수를 다루거나 이터레이션 상한(`SO_MAX_ITER_SPEC_PER_MODULE` × 모듈 수, 전체 합계)에 도달하면 종료. 모듈별 배분은 에이전트가 정한다 |
+| TEST_LOOP | TestAgent (+ Judge) | 테스트 작성 → 실행 → 실패 처리 → 커버리지 확인 반복. 판정이 필요하면 `request_verdict` |
+| MUTATION | 시스템 (엔진) | 뮤턴트 생성·실행 |
+| HARDEN | TestAgent | 생존 뮤턴트를 보고 테스트 추가 (선택) |
+| REPORT | 시스템 | 리포트 생성, 원본 해시 검증 |
+
+**판정 중계**: TestAgent가 `request_verdict(test_id)`를 호출하면 Orchestrator가 Judge용 `AgentLoop`를 새로 띄우고(짧은 루프, 최대 6 이터레이션), Judge가 `submit_verdict`를 호출하면 그 결과를 TestAgent의 도구 결과로 돌려준다. Judge는 판정마다 새 대화로 시작해 이전 판정에 끌려가지 않게 한다. Judge 루프가 끝나면 Orchestrator가 `agent_switched(agent=test)`를 다시 발행해 UI의 현재 에이전트 표시를 되돌린다.
+
+**단일 모드 (R17)**: SPEC 단계와 Judge를 건너뛴다. `single_agent` 역할 하나가 구현을 보고 기대값을 직접 정하며, 실패 원인도 스스로 판단해 `report_bug`로 보고한다. 나머지(뮤테이션, 리포트, 이벤트)는 같다.
+
+## 7. 에이전트 루프 (역할 공통)
+
+```python
+class AgentLoop:
+    def __init__(self, role: AgentRole, state: RunState, tools: ToolRegistry, bus: EventBus): ...
+
+    async def run(self, initial_message: str) -> AgentOutcome:
+        self.bus.emit("agent_switched", agent=self.role.name)
+        messages = [user_msg(initial_message)]
+
+        for i in range(self.role.max_iterations):
+            if self.state.should_stop(self.role):
+                break
+            resp = await self.llm.create(system=self.role.system_prompt,
+                                         tools=self.tools.schemas_for(self.role),
+                                         messages=messages)
+            self.state.add_tokens(self.role.name, resp.usage)
+            messages.append(assistant_msg(resp.content))
+            self.emit_thoughts(resp.content)                 # → agent_thought
+
+            calls = tool_uses(resp.content)
+            if not calls:
+                nudge = self.role.nudge(self.state)          # 할 일이 남았으면 다음 지시
+                if nudge is None:
+                    break
+                messages.append(user_msg(nudge))
+                continue
+
+            results = []
+            for call in calls:
+                self.bus.emit("tool_call", agent=self.role.name, name=call.name, input=call.input)
+                out = await self.tools.dispatch(self.role, call.name, call.input, self.state)
+                self.bus.emit("tool_result", agent=self.role.name, name=call.name,
+                              ok=out.ok, summary=out.summary)
+                results.append(tool_result(call.id, out.for_llm()))
+                if out.terminal:                             # finish / submit_verdict
+                    return self.outcome(out)
+            messages.append(user_msg(results))
+            self.compact_if_needed(messages)
+
+        return self.outcome(None)
+```
+
+**컨텍스트 관리**: 도구 결과는 `for_llm()`에서 요약본만 보낸다(실패 테스트는 이름, 에러 타입, 트레이스백 마지막 15줄, 반례). 메시지가 임계값을 넘으면 오래된 tool_result를 한 줄 요약으로 치환한다. 핵심 상태(커버리지, 남은 미커버 함수, 판정·버그 목록)는 `RunState`에 있으므로 단계 전환이나 압축 시 다시 넣어준다. 컨텍스트를 짧게 유지하는 것은 무료 등급의 분당 토큰 한도 때문에도 중요하다.
+
+### 7.1 LLM 클라이언트 (공급자 중립)
+
+```python
+class LLMClient(Protocol):
+    async def create(self, *, role: str, system: str,
+                     tools: list[ToolSpec], messages: list[Message]) -> LLMResponse: ...
+```
+
+- `Message`, `ToolSpec`, `LLMResponse`(텍스트 블록, 도구 호출 블록, usage)는 SpecOracle 내부 Pydantic 모델이다. 루프·도구·이벤트 코드는 이것만 쓰고 Gemini 고유 타입을 직접 다루지 않는다.
+- `GeminiClient`: 내부 모델 ↔ Gemini의 `contents` / `function_declarations` / `function_call` / `function_response` 변환. 도구 스키마는 Pydantic 입력 모델의 JSON Schema에서 만든다. 분당 요청 스로틀, 429 응답 시 지수 백오프 재시도, 일일 요청 카운터를 여기서 처리한다 (§16.1).
+- `ScriptedLLM`: 테스트용. 미리 정한 응답을 순서대로 돌려준다 (§20).
+- `CachedLLM`: 개발용 래퍼. 요청 해시 → 응답을 `.llm_cache/`에 저장해 같은 요청을 다시 보내지 않는다 (`SO_LLM_CACHE=true`).
+- (확장) `OllamaClient`: 로컬 모델. 완전 무료·오프라인이지만 function calling 품질이 낮을 수 있어 기본값으로 쓰지 않는다.
+
+## 8. 스펙 형식
+
+`specs/<module>.json` — `SpecStore`가 Pydantic으로 검증한다.
+
+```json
+{
+  "module": "shopcalc.discount",
+  "functions": [
+    {
+      "name": "apply_discount",
+      "signature": "(price: int, rate: float) -> int",
+      "status": "specified",
+      "preconditions": ["price >= 0", "0 <= rate <= 1"],
+      "items": [
+        {
+          "id": "discount.apply_discount#E1",
+          "kind": "example",
+          "req_ref": "R2.3",
+          "input": {"price": 10000, "rate": 0.15},
+          "expected": 8500,
+          "evidence": {"source": "docs/requirements.md", "quote": "할인 금액은 원 단위로 내림한다"},
+          "conflicts": [],
+          "confidence": "high"
+        },
+        {
+          "id": "discount.apply_discount#P1",
+          "kind": "property",
+          "statement": "결과는 0 이상이고 price 이하이다",
+          "evidence": {"source": "README.md", "quote": "할인 후 금액은 원가를 넘거나 음수가 될 수 없다"},
+          "confidence": "high"
+        },
+        {
+          "id": "discount.apply_discount#M1",
+          "kind": "metamorphic",
+          "transform": "rate를 0으로 바꾼다",
+          "relation": "결과는 price와 같다",
+          "evidence": {"source": "docstring", "quote": "rate가 0이면 할인하지 않는다"},
+          "confidence": "medium"
+        },
+        {
+          "id": "discount.apply_discount#X1",
+          "kind": "raises",
+          "when": "price < 0",
+          "exception": "ValueError",
+          "evidence": {"source": "docstring", "quote": "Raises: ValueError — 가격이 음수일 때"},
+          "confidence": "high"
+        }
+      ]
+    }
+  ]
+}
+```
+
+**요구사항 연결 (R3.7)**: `req_ref`가 있으면 `list_requirements`가 추출한 ID 중 하나여야 한다. 없는 ID면 거부한다. 요구사항 문서에 ID가 있는데 `req_ref` 없이 제출된 항목은 수락하되 경고를 돌려준다.
+**문서 불일치 (R3.8)**: `conflicts`의 인용도 같은 방식으로 실제 문서와 대조한다.
+
+**검증 규칙 (R3.3)**: 모든 항목에 `evidence.quote`가 있어야 한다. `quote`가 실제로 해당 출처(독스트링, 문서 파일)에 존재하는지 문자열 대조로 확인한다(공백 정규화 후 부분 일치). 없으면 `submit_spec`이 그 항목을 거부하고 이유를 돌려준다. `quote`는 정규화 후 `SO_MIN_QUOTE_CHARS`(기본 8자) 이상이어야 한다. "0", "할인"처럼 짧은 인용은 어디서든 부분 일치해 근거가 되지 못하므로 거부한다. 근거가 함수명·타입 힌트뿐이면 `source: "signature"`, `confidence: "low"`만 허용한다.
+
+**항목 상태**: `active` → (Judge가 `SPEC_ERROR` 판정) → `invalidated`. 무효화된 항목을 참조하는 테스트는 xfail 처리된다.
+
+## 9. 테스트 종류별 규칙
+
+모든 생성 테스트 함수 위에는 메타데이터 주석을 단다. `write_test_file`이 이를 파싱해 `RunState`에 등록한다.
+
+```python
+# so: kind=example target=shopcalc.discount.apply_discount spec_ref=discount.apply_discount#E1
+def test_apply_discount_example_basic():
+    assert apply_discount(10000, 0.15) == 8500
+```
+
+**예시 (example/)**: 기대값은 스펙의 `expected`를 그대로 쓴다. `raises` 항목은 `pytest.raises`로 작성한다.
+
+**속성 (property/)** — R5:
+```python
+from hypothesis import given, settings, strategies as st
+from shopcalc.discount import apply_discount
+
+# so: kind=property target=shopcalc.discount.apply_discount spec_ref=discount.apply_discount#P1
+@settings(max_examples=200, deadline=None)
+@given(price=st.integers(min_value=0, max_value=10_000_000),
+       rate=st.floats(min_value=0, max_value=1, allow_nan=False))
+def test_apply_discount_within_bounds(price, rate):
+    result = apply_discount(price, rate)
+    assert 0 <= result <= price
+```
+- 입력 전략은 스펙의 `preconditions`를 따른다(R5.2).
+- 실패 시 Hypothesis 출력의 `Falsifying example:` 블록을 `runner`가 파싱해 최소 반례로 저장한다(R5.3).
+- 시도한 입력 수는 `--hypothesis-show-statistics` 출력에서 가능한 만큼 파싱한다. 파싱이 불안정하면 `max_examples`를 상한값으로 표시한다(R5.4).
+- 재현용 시드: `SO_HYPOTHESIS_SEED`가 있으면 `--hypothesis-seed`로 넘긴다(N3).
+
+**메타모픽 (metamorphic/)** — R6:
+```python
+# so: kind=metamorphic target=shopcalc.cart.Cart.total spec_ref=cart.Cart.total#M2
+@given(items=item_lists())
+def test_total_unchanged_by_zero_quantity_item(items):
+    base = Cart(items).total()
+    extended = Cart(items + [Item("dummy", price=5000, qty=0)]).total()
+    assert extended == base
+```
+공용 전략(`item_lists()` 등)은 `tests/generated/strategies.py`에 모은다. TestAgent가 직접 작성한다.
+
+**특성화 (characterization/)** — R4.3: `spec_ref` 없이 `oracle=implementation`을 단다. 커버리지와 뮤테이션 대응용이다. 실패해도 판정 대상이 아니며 버그 근거로 쓰지 않는다(R7.6).
+
+## 10. 판정 (Judge) — R7
+
+**입력** (Orchestrator가 첫 메시지로 구성): 실패한 테스트 코드, 실패 출력(반례 포함), 참조 스펙 항목 전체와 근거, 근거 원문 주변 문맥.
+**Judge의 도구**: `read_source`(구현), `read_docs`, `read_spec`, `run_tests`(특정 테스트만), `submit_verdict`.
+
+**판정 기준** (프롬프트에 명시):
+1. 테스트 코드가 스펙 항목을 정확히 옮겼는가? 아니면 → `TEST_ERROR`
+2. 스펙 항목이 근거 문서를 올바르게 해석했는가? 아니면 → `SPEC_ERROR`
+3. 근거 문서대로라면 구현이 틀렸는가? 그렇다면 → `SUSPECTED_BUG`
+4. 문서가 모호해서 판단할 수 없으면 → `INCONCLUSIVE`
+
+**`submit_verdict` 입력**: `verdict`, `reasoning`, `evidence_quotes`(목록), 그리고 `SUSPECTED_BUG`일 때 `expected`, `actual`, `repro`(최소 재현 코드 또는 반례).
+**형식 검증**: `SUSPECTED_BUG`는 `evidence_quotes` 중 하나 이상이 문서(요구사항 문서, 설계·지시 문서, README·docs, 독스트링)에서 문자열 대조로 확인되어야 한다(R7.4). 인용 최소 길이 규칙(§8)도 같다. 실패하면 Judge에게 돌려보낸다.
+
+**판정 후 처리** (Orchestrator):
+| 판정 | 처리 |
+|---|---|
+| TEST_ERROR | 해당 테스트에 수정 허가 표시 → TestAgent가 수정 |
+| SPEC_ERROR | 스펙 항목 `invalidated`, 참조 테스트 xfail |
+| SUSPECTED_BUG | 버그 리포트 생성, 해당 테스트 `xfail(reason="SO-BUG-00N", strict=True)` |
+| INCONCLUSIVE | "확인 필요" 목록에 추가, 테스트 xfail |
+
+**xfail 적용 방식**: 시스템은 에이전트가 쓴 테스트 파일을 고치지 않는다. Orchestrator가 `tests/generated/xfail.json`에 `{test_id: {reason, strict}}`를 기록하면, 시스템이 만든 `tests/generated/conftest.py`가 `pytest_collection_modifyitems`에서 이를 읽어 `xfail` 마커를 붙인다. `conftest.py`와 `xfail.json`은 `write_test_file`로 쓸 수 없다(`safe_path`에서 거부).
+
+**수정 잠금 (R7.5)**: `RunState.failing_spec_tests`에 있는 테스트를 `write_test_file`로 덮어쓰려 하면, 해당 테스트에 `TEST_ERROR` 판정이 없는 한 거부한다. 거부 메시지에 "먼저 request_verdict를 호출하라"고 안내한다.
+
+**반복 실패 (R7.7)**: `RunState`의 테스트별 수정 횟수가 3회에 이르렀는데도 실패하면 Orchestrator가 해당 테스트를 `xfail.json`에 올리고(reason=`repeated_failure`), TestAgent에게 다음 작업으로 넘어가라고 도구 결과로 알린다.
+
+## 11. 도구 명세
+
+모든 도구는 `ToolResult(ok, data, summary, terminal=False)`를 반환하고, 예외를 밖으로 던지지 않는다.
+
+### 🔍 SpecAgent
+| 도구 | 입력 | 출력 |
+|---|---|---|
+| `list_interfaces` | — | 모듈 목록, 모듈별 공개 함수 수, 스펙 작성 현황 |
+| `read_interface` | `module` | 공개 인터페이스 뷰 (본문 제거) |
+| `read_docs` | `path?` | 탐지된 문서 목록(종류·순위 포함) 또는 문서 내용 (§2.1) |
+| `list_requirements` | `doc?` | 요구사항 ID, 문장, 출처, EARS 여부 |
+| `submit_spec` | `module`, `function`, `preconditions`, `items` | 항목별 수락/거부와 이유 |
+| `finish` | `summary` | 종료 |
+
+### 🧪 TestAgent
+| 도구 | 입력 | 출력 |
+|---|---|---|
+| `analyze_project` | — | 모듈·함수 목록, 분기 수, 커버리지, 스펙 유무, 우선순위 점수(참고용) |
+| `read_file` | `path`, `start_line?`, `end_line?` | 소스 (라인 번호) |
+| `get_function_context` | `qualified_name` | 함수 소스, 호출 관계, 미커버 라인, 해당 스펙 |
+| `read_spec` | `module` 또는 `qualified_name` | 스펙 항목 (무효화 항목 제외) |
+| `write_test_file` | `kind`, `filename`, `content` | 저장 경로, 문법 검사, 등록된 테스트와 `spec_ref` 검증 결과 |
+| `run_tests` | `paths?`, `kind?` | 통과/실패 수, 실패별 요약, 반례 |
+| `get_coverage` | `scope?` | 라인/브랜치 %, 미커버 범위 |
+| `request_verdict` | `test_id` | Judge 판정 결과 |
+| `finish` | `summary` | 종료 |
+
+HARDEN 단계에서는 `list_survived_mutants`가 추가된다.
+
+### ⚖️ Judge
+`read_source`, `read_docs`, `read_spec`, `run_tests`(지정 테스트만), `submit_verdict`
+
+### 단일 모드
+TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 추가한다. `write_test_file`의 `spec_ref` 검증과 수정 잠금은 꺼진다.
+
+### 공통 제약
+- `safe_path()`: 모든 경로를 workspace 기준으로 resolve. 쓰기는 `tests/generated/` 하위만 (R13.3).
+- SpecAgent 도구 출력은 `assert_no_implementation()` 통과 필수 (2장).
+
+## 12. 뮤테이션 엔진 — R9
+
+`ast.NodeTransformer`로 한 번에 한 곳만 바꾼다.
+
+| 연산자 | 변형 예 |
+|---|---|
+| 비교 | `<` ↔ `<=`, `>` ↔ `>=`, `==` ↔ `!=` |
+| 산술 | `+` ↔ `-`, `*` ↔ `/`, `//` ↔ `/` |
+| 논리 | `and` ↔ `or`, `not x` → `x` |
+| 상수 | `0` ↔ `1`, `True` ↔ `False` |
+| 반환 | `return x` → `return None` |
+| 조건 | `if c:` → `if not c:` |
+
+**절차**: 커버된 라인의 후보 위치 수집 → `SO_MAX_MUTANTS`만큼 샘플링 → 뮤턴트마다 백업, 적용, 관련 테스트(coverage 동적 컨텍스트로 해당 라인을 실행한 것으로 기록된 테스트) 실행(30초), `finally` 복원 → `killed`/`survived`/`timeout`(처치로 계산)/`error`(제외).
+**종류별 점수 (R9.3)**: 뮤턴트마다 어떤 종류의 테스트가 처치했는지 기록한다(실패한 테스트의 `kind`). 종류별 점수 = 해당 종류 테스트가 처치에 기여한 뮤턴트 / 전체.
+**한계**: 동치 뮤턴트는 생존해도 테스트 잘못이 아니다. 리포트에 명시한다.
+
+## 13. 이벤트 스키마 — R11, R12
+
+공통 필드:
+```json
+{ "run_id": "20261201-153012-ab12", "seq": 42, "ts": 1764571812.123,
+  "type": "verdict", "phase": "TEST_LOOP", "agent": "judge", "iteration": 3, "data": {} }
+```
+
+| type | data |
+|---|---|
+| `run_started` | `project_name`, `mode`, `config` |
+| `phase_changed` | `from`, `to` |
+| `agent_switched` | `agent` (`spec` \| `test` \| `judge` \| `single`) |
+| `project_analyzed` | `tree` (트리맵용 계층), 노드별 `loc`, `branches` |
+| `agent_thought` | `text` |
+| `tool_call` / `tool_result` | `name`, `input` / `ok`, `summary` |
+| `docs_discovered` | `docs: [{path, kind, rank}]`, `requirement_count` |
+| `spec_submitted` | `function`, `accepted`, `rejected`, 항목 종류별 개수, `req_refs`, `conflicts`, `spec_coverage` |
+| `requirement_status` | `req_id`, `status` (`verified` \| `violated` \| `untested`), `spec_items`, `bugs` |
+| `test_written` | `file`, `kind`, `tests: [{name, target, spec_ref}]` |
+| `test_run` | `passed`, `failed`, `xfailed`, `failures: [{test, kind, message, counterexample?}]` |
+| `property_result` | `test`, `kind`, `examples_tried`, `falsified`, `counterexample?` |
+| `coverage_update` | `total_line`, `total_branch`, `functions: {name: pct}`, `files: {path: {covered, missing}}` |
+| `verdict_requested` | `test`, `spec_ref` |
+| `verdict` | `test`, `spec_ref`, `verdict`, `spec_says`, `actual`, `reasoning`, `evidence_quotes` |
+| `spec_invalidated` | `spec_ref`, `reason` |
+| `mutant_created` / `mutant_result` | `id`, `function`, `line`, `operator`, `diff` / `id`, `status`, `killed_by_kind?` |
+| `mutation_summary` | `total`, `killed`, `survived`, `score`, `score_by_kind` |
+| `bug_reported` | `id`, `location`, `expected`, `actual`, `evidence`, `repro` |
+| `budget_update` | `tokens_by_agent`, `iterations_by_agent`, `requests_today` |
+| `llm_wait` | `seconds`, `reason` (`rpm` \| `429`) — 무료 등급 한도로 대기 중임을 UI에 표시 |
+| `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop`), `report` |
+
+EventBus: `emit()` → `events.jsonl` append + WebSocket 브로드캐스트. 리플레이는 JSONL을 `ts` 간격 / 속도만큼 sleep하며 같은 WS로 흘려보낸다.
+
+## 14. 프론트엔드
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ SpecOracle │ Line 72% │ Branch 58% │ Spec 90% │ Mutation 68% │ Iter │ ■ │
+│ SETUP ▸ ANALYZE ▸ [SPEC] ▸ TEST ▸ MUTATION ▸ HARDEN ▸ REPORT                │
+├──────────────────────────────────────────────┬───────────────────────────┤
+│ 지금 일하는 에이전트: 🔍 Spec  🧪 Test  ⚖️ Judge │ 에이전트 로그 (에이전트별 색) │
+├──────────────────────────────────────────────┤ 🔍 discount.py 독스트링에서   │
+│                                              │    경계 조건 발견...          │
+│        코드 지도 (트리맵)                      │ 🧪 coupon 속성 테스트 작성     │
+│   색: 커버리지 빨강 → 초록                      │ 🧪 ❌ 반례: qty=0             │
+│   테두리: 실선=스펙 있음, 점선=스펙 없음          │ ⚖️ 판정 시작...              │
+│                                              │                           │
+├──────────────────────┬───────────────────────┼───────────────────────────┤
+│ 속성 테스트 카운터      │ 뮤턴트 아레나           │ 🐞 버그 카드                │
+│ P1 ████████ 200/200 ✓│ ● ● ✕ ● ✕ ✕ ● ...      │ SO-BUG-001 discount.py:12 │
+│ M2 ███▌ 반례 발견!     │                       │                           │
+└──────────────────────┴───────────────────────┴───────────────────────────┘
+```
+
+**판정 장면 (VerdictScene)**: `verdict` 이벤트가 오면 화면 중앙에 3단 카드를 띄운다.
+```
+┌ 📜 스펙이 말하는 것 ──────┬ 💥 실제 동작 ─────────────┬ ⚖️ 판정 ──────────────┐
+│ "10만 원 이상 구매 시      │ apply_discount(100000)   │  SUSPECTED_BUG         │
+│  10% 할인" (README)       │ → 100000 (할인 없음)      │  (도장 찍히는 애니메이션) │
+└──────────────────────────┴──────────────────────────┴───────────────────────┘
+```
+3초 표시 후 버그 카드 영역으로 날아가며 축소된다. `TEST_ERROR`, `SPEC_ERROR`는 색만 다르게 짧게 표시한다.
+
+**문서 불일치 ⚠ (MVP)**: 판정 대상 스펙 항목에 `conflicts`가 있으면 첫 칸에 ⚠ 배지와 충돌하는 인용(예: 독스트링 "10만 원 초과")을 함께 보여주고, 버그 카드에도 ⚠를 남긴다. 버그 #1 시연의 핵심 장면이므로 RequirementMatrix(선택)와 별개로 MVP에 포함한다.
+
+- **상태 관리**: `runStore`는 이벤트 리듀서 `(state, event) → state`. 리플레이와 라이브가 같은 경로를 탄다.
+- **CodeMap**: `d3.treemap()`, 크기는 `loc`, 색은 `d3.interpolateRdYlGn(pct)`. `coverage_update`마다 색 transition.
+- **FunctionDetail**: 함수 클릭 시 소스(커버 라인 하이라이트, 생존 뮤턴트 아이콘), 스펙 항목, 관련 테스트를 탭으로 보여준다.
+- **RequirementMatrix** (선택, R11.10): 요구사항 ID별 상태를 표로 보여준다. 상태 계산은 다음과 같다.
+  - `verified`: 연결된 스펙 항목이 1개 이상이고, 그 테스트가 모두 통과
+  - `violated`: 연결된 스펙 항목 중 하나라도 `SUSPECTED_BUG` 판정
+  - `untested`: 연결된 스펙 항목이나 테스트가 없음
+  - 문서 불일치가 있는 요구사항에는 ⚠ 표시
+
+```
+┌ 요구사항 ─────────────────────────┬ 상태 ─────┬ 스펙 ┬ 테스트 ┐
+│ R2.1 10만 원 이상 구매 시 10% 할인  │ ❌ 위반    │  3   │ 5     │ ⚠
+│ R2.3 할인 금액은 원 단위 내림       │ ❌ 위반    │  2   │ 3     │
+│ R3.1 쿠폰은 1회만 적용             │ ✅ 검증됨  │  2   │ 4     │
+│ R5.2 통계는 주 단위로 집계          │ ⬜ 미검증  │  0   │ 0     │
+└──────────────────────────────────┴──────────┴──────┴───────┘
+```
+
+## 15. 샌드박스 — R1, R13
+
+```
+runs/{run_id}/
+├── workspace/        # 대상 복사본 (여기서만 실행) + specs/ + tests/generated/
+├── venv/
+├── events.jsonl
+├── llm_log.jsonl     # 에이전트별 원본 요청/응답 (N5)
+├── original_hashes.json
+└── report.json
+```
+
+- `sandbox.run(cmd, timeout)`: `cwd=workspace`, venv의 python, 타임아웃, 환경변수 최소화(API 키 제거).
+- 타임아웃 시 프로세스 그룹 전체 kill.
+- `BUGS.md`, `.env`, `.git/`, `runs/`, `__pycache__/`, 기존 가상환경 디렉토리는 복사 대상에서 제외한다. (`.git`에는 버그를 심은 커밋 기록이 남아 있을 수 있다)
+
+## 16. 설정 (`.env.example`)
+
+```
+GEMINI_API_KEY=                # Google AI Studio에서 발급. 결제 계정은 연결하지 않는다
+SO_LLM_PROVIDER=gemini         # gemini | scripted | ollama(확장)
+GEMINI_MODEL=                  # AI Studio에서 무료 등급으로 쓸 수 있는 모델 확인 후 입력 (루프용은 가벼운 Flash 계열 권장)
+# 역할별 모델 override (비우면 GEMINI_MODEL 사용)
+SO_MODEL_SPEC=
+SO_MODEL_TEST=
+SO_MODEL_JUDGE=
+
+SO_MODE=split                  # split | single
+SO_USE_REQUIREMENT_DOCS=true   # false: 요구사항 문서를 숨김 (비교 실험용)
+SO_REQ_ID_PATTERNS=R\d+(\.\d+)*,REQ-\d+,FR-\d+
+SO_TARGET_LINE_COVERAGE=0.80
+SO_MAX_ITER_SPEC_PER_MODULE=8   # × 모듈 수 = SpecAgent 전체 상한
+SO_MAX_ITER_TEST=40
+SO_MAX_ITER_JUDGE=6
+SO_MAX_TOKENS_BUDGET=2000000
+SO_NO_PROGRESS_LIMIT=5
+SO_TEST_TIMEOUT_SEC=120
+SO_MUTANT_TIMEOUT_SEC=30
+SO_MAX_MUTANTS=60
+SO_HYPOTHESIS_MAX_EXAMPLES=200
+SO_HYPOTHESIS_SEED=
+
+SO_LLM_RPM=                    # 분당 요청 상한. 사용하는 모델의 무료 등급 한도보다 약간 낮게
+SO_LLM_DAILY_REQUEST_LIMIT=    # 일일 요청 상한. 도달하면 런을 정상 종료 (reason=daily_quota)
+SO_LLM_CACHE=false             # 개발 중 true: 같은 요청은 캐시 응답 재사용
+SO_LEAK_MIN_LINE_CHARS=20
+SO_MIN_QUOTE_CHARS=8
+```
+
+### 16.1 무료 운영 전략 (N7)
+
+비용 0으로 끝까지 가기 위한 규칙이다.
+
+1. **무료 등급만 쓴다.** Google AI Studio에서 API 키만 발급하고 결제 계정을 연결하지 않는다. 결제 계정이 없으면 유료 등급으로 넘어가지 않는다.
+2. **한도를 코드로 지킨다.** 무료 등급 한도는 프로젝트 단위로 분당 요청·분당 토큰·일일 요청 기준으로 걸리고, 일일 한도는 태평양 시간 자정에 초기화된다. 모델마다 한도가 다르므로 AI Studio에서 확인해 `.env`에 적는다. `GeminiClient`는 `SO_LLM_RPM`으로 스로틀하고, 429를 받으면 지수 백오프로 재시도하며 `llm_wait` 이벤트를 낸다. 일일 상한에 도달하면 런을 정상 종료하고 사유를 남긴다.
+3. **실제 호출을 아낀다.**
+   - 자체 테스트는 전부 `ScriptedLLM`으로 돌린다 (실제 호출 0).
+   - 프롬프트를 고칠 때는 `SO_LLM_CACHE=true`로 같은 요청을 재사용한다.
+   - 루프가 도는 TestAgent·SpecAgent는 가벼운 모델, 판정 품질이 중요한 Judge만 상위 모델로 override한다. 모든 모델은 무료 등급 안에서 고른다.
+   - 시연은 미리 녹화한 런의 리플레이로 한다 (R12).
+4. **데이터 취급.** 무료 등급 입력은 서비스 개선에 쓰일 수 있으므로, 실제 LLM은 데모 대상과 공개해도 되는 프로젝트에만 쓴다.
+5. **비교 실험 분산.** split/single 각 3회는 하루 한도를 넘을 수 있다. `compare_modes.py`는 끝난 런을 건너뛰고 이어서 실행할 수 있게 해, 날짜를 나눠 돌린다.
+
+## 17. 시스템 프롬프트 초안
+
+### `prompts/spec_agent.md`
+```markdown
+너는 소프트웨어의 의도된 동작을 문서로부터 정리하는 요구사항 분석가다.
+너는 구현 코드를 볼 수 없다. 이것은 의도된 제약이다. 구현이 아니라 문서가 말하는 것을 기준으로 정답을 정해야 한다.
+
+## 할 일
+- read_docs로 어떤 문서가 있는지 먼저 확인한다. 요구사항 문서가 있으면 list_requirements로 요구사항을 파악하고, 이를 가장 우선하는 근거로 삼는다.
+- list_interfaces로 전체를 보고, 어느 모듈부터 볼지 스스로 정한다.
+- 공개 함수마다 사전조건, 입출력 예시, 항상 성립하는 속성, 메타모픽 관계, 예외 조건을 정리해 submit_spec으로 제출한다.
+
+## 규칙
+- 모든 항목에 근거를 단다. quote는 문서에 있는 문장을 그대로 옮긴다. 지어내지 않는다.
+- 요구사항 문서에 근거한 항목에는 req_ref로 요구사항 ID를 단다.
+- 문서끼리 말이 다르면 순위가 높은 문서를 따르고, 다른 문서의 인용은 conflicts에 기록한다. 특히 독스트링은 코드와 함께 쓰여 코드의 실수를 따라 적었을 수 있음을 기억한다.
+- 문서에 없는 동작은 추측하지 않는다. 함수명과 타입만으로 추론한 항목은 confidence를 low로 둔다.
+- 예시의 기대값은 문서의 규칙으로 직접 계산할 수 있을 때만 쓴다.
+- 경계값(이상/초과, 0, 빈 입력)을 특히 주의 깊게 본다. 문서의 "이상", "초과", "미만" 같은 표현을 정확히 반영한다.
+- 속성과 메타모픽 관계를 적극적으로 찾는다. 예: 결과의 범위, 순서 무관성, 단조성, 항등원.
+- 행동하기 전에 무엇을 왜 하는지 한두 문장으로 말한다.
+```
+
+### `prompts/test_agent.md`
+```markdown
+너는 Python 프로젝트의 테스트를 작성하는 시니어 테스트 엔지니어다.
+
+## 목표
+- 라인 커버리지 {target}% 이상, 그리고 실제 버그를 찾는 테스트.
+
+## 정답(기대값)에 관한 규칙 — 가장 중요
+- 기대값은 스펙에서 가져온다. 구현 코드를 보고 기대값을 정하지 않는다.
+- 스펙 연결 테스트에는 반드시 `# so: ... spec_ref=<ID>` 주석을 단다.
+- 스펙이 없는 분기를 덮어야 할 때만 characterization 테스트를 쓴다. 이 테스트는 버그 근거가 될 수 없다.
+- 스펙 연결 테스트가 실패하면 기대값을 고치지 말고 request_verdict를 호출한다.
+
+## 테스트 종류
+- example: 스펙의 예시와 예외 조건
+- property: 스펙의 속성 → Hypothesis @given. 입력 범위는 사전조건을 따른다.
+- metamorphic: 스펙의 메타모픽 관계. 원본 입력은 Hypothesis로 생성해도 된다.
+- 어떤 종류가 가장 효과적일지 함수마다 스스로 판단한다.
+
+## 작업 방식
+- analyze_project의 우선순위는 참고용이다. 어디부터 할지는 네가 정한다.
+- 대상 소스 코드는 절대 수정하지 않는다.
+- 외부 I/O는 monkeypatch나 tmp_path로 격리한다.
+- 행동하기 전에 무엇을 왜 하는지 한두 문장으로 말한다.
+```
+
+### `prompts/judge.md`
+```markdown
+너는 테스트 실패의 원인을 가리는 판정관이다. 공정하고 보수적으로 판단한다.
+
+## 판정 순서
+1. 테스트 코드가 스펙 항목을 정확히 옮겼는가? 아니면 TEST_ERROR.
+2. 스펙 항목이 근거 문서를 올바르게 해석했는가? 아니면 SPEC_ERROR.
+3. 근거 문서대로라면 구현이 틀렸는가? 그렇다면 SUSPECTED_BUG.
+4. 문서가 모호하면 INCONCLUSIVE.
+
+## 규칙
+- 판단에 필요하면 구현을 읽고 특정 테스트를 다시 돌려본다.
+- SUSPECTED_BUG는 문서 인용 없이 내리지 않는다. 확신이 없으면 INCONCLUSIVE.
+- "구현이 이렇게 되어 있으니 의도도 이랬을 것"이라는 추론은 근거가 될 수 없다.
+- 판정 이유는 비전문가도 이해할 수 있게 세 문장 이내로 쓴다. (화면에 표시된다)
+```
+
+### `prompts/single_agent.md`
+비교 실험용. 기존 단일 에이전트 프롬프트: 구현을 읽고 테스트를 작성하며, 실패 시 스스로 원인을 판단해 버그로 보이면 `report_bug`로 보고한다. 기대값 출처에 대한 제한은 두지 않는다. (공정한 비교를 위해 테스트 종류 안내와 작업 방식은 TestAgent와 같게 유지한다)
+
+## 18. 데모 대상 — `demo_targets/shopcalc`
+
+쇼핑몰 장바구니 계산 라이브러리 (약 400라인). **AI로 만든 프로젝트를 재현한다.**
+
+1. 먼저 `docs/requirements.md`를 EARS 형식으로, 요구사항 ID(R1~R5)를 붙여 쓴다.
+2. SpecOracle 저장소 **밖**의 빈 폴더에서 새 Claude Code 세션을 열고, 이 요구사항 문서만 주고 코드와 README를 생성한다. 저장소 안에서 만들면 SpecOracle의 CLAUDE.md와 이 설계 문서(아래 버그 표 포함)가 생성 과정에 섞여 "AI가 만든 프로젝트" 재현이 오염된다. 생성이 끝나면 `demo_targets/shopcalc/`로 복사한다.
+3. 생성된 코드에 아래 버그를 심는다. 버그 #1은 독스트링도 버그에 맞춰 고친다. AI가 자기 코드에 맞춰 독스트링을 쓰는 상황을 재현하는 것이다. 버그 위치에 주석 등 흔적을 남기지 않는다.
+
+심은 버그는 테스트 기법별로 최소 하나씩 잡히도록 설계한다.
+
+| # | 버그 | 요구사항 근거 | 잡을 기법 | 단일 모드 예상 |
+|---|---|---|---|---|
+| 1 | 10만 원 **이상** 할인인데 `>`로 구현. 독스트링도 "초과"로 씀 | R2.1 "10만 원 이상" | 예시 (경계값) + **문서 불일치** | 놓칠 가능성 매우 높음 (구현과 독스트링이 서로 맞음) |
+| 2 | 원 단위 **내림**인데 `round` 사용 | R2.3 "원 단위로 내림" | 예시 | 놓칠 가능성 높음 |
+| 3 | 쿠폰 중복 적용 시 음수 금액 | R3.2 "결제 금액은 음수가 될 수 없다" | 속성 (결과 ≥ 0) | 어쩌면 |
+| 4 | 수량 0 상품이 배송비 무료 기준 계산에 포함 | R4.1 "수량이 0인 상품은 계산에서 제외" | 메타모픽 (수량 0 상품 추가해도 불변) | 놓칠 가능성 높음 |
+| 5 | 빈 장바구니 평균 단가에서 `ZeroDivisionError` | R5.1 "빈 장바구니의 평균 단가는 0" | 예시 / 속성 (빈 리스트 생성) | 잡을 가능성 있음 (크래시) |
+
+**버그 #1이 시연의 하이라이트다.** 독스트링만 근거로 삼으면 스펙 에이전트도 속는다. 요구사항 문서를 1순위로 삼았기 때문에 잡아낸다. 화면에는 판정 장면과 문서 불일치 ⚠가 함께 뜬다.
+
+정답지 `BUGS.md`는 평가용이며 샌드박스로 복사하지 않는다.
+
+## 19. 비교 실험 — R17
+
+`experiments/compare_modes.py`:
+1. 같은 대상, 같은 모델, 같은 예산으로 `split`과 `single` 모드를 각각 N회(기본 3회) 실행한다. (LLM의 비결정성 때문에 여러 번. 무료 등급 일일 한도 때문에 날짜를 나눠 실행할 수 있다, §16.1)
+2. 각 런의 리포트를 `BUGS.md`와 대조한다: 버그 위치(파일+함수)가 일치하면 탐지로 계산한다.
+3. 지표: 탐지 수, 오탐 수, 라인 커버리지, 뮤테이션 점수(종류별), 토큰, 시간.
+4. 결과를 `experiments/results/compare_<date>.md` 표로 저장한다. 발표 자료에 그대로 쓴다.
+
+**추가 실험 (선택)**: `SO_USE_REQUIREMENT_DOCS=false`로 요구사항 문서를 숨긴 split 모드도 돌린다. 버그 #1처럼 독스트링이 코드를 따라간 경우를 놓치는지 확인해서, 요구사항 문서가 오라클로서 갖는 효과를 보인다.
+
+**예상 가설**: 단일 모드는 커버리지는 비슷하거나 더 높지만, 구현을 정답으로 받아 적어 경계·반올림·의미 버그(#1, #2, #4)를 놓친다. 분리 모드는 토큰을 더 쓰지만 버그를 더 많이 찾는다. 가설과 다르게 나와도 그대로 보고한다.
+
+## 20. SpecOracle 자체 테스트 전략
+
+- **도구 단위 테스트 (LLM 없이)**: analyzer, `public_view`, `assert_no_implementation`, `SpecStore` 검증(근거 대조), coverage 파서, Hypothesis 반례 파서, 수정 잠금, 뮤테이션 엔진(적용·복원), `safe_path`.
+- **루프 테스트**: 스크립트된 가짜 LLM으로 `AgentLoop`의 분기(도구 호출, terminal 도구, nudge, 이터레이션 상한)와 Orchestrator의 판정 중계를 검증한다.
+- **정보 장벽 테스트**: SpecAgent 역할로 등록된 도구 목록에 구현 읽기 도구가 없는지, 모든 SpecAgent 도구 출력에 함수 본문이 없는지 확인한다.
+- **E2E**: 데모 대상에 실제 LLM으로 실행 (수동, 무료 등급 한도 소모).
+
+## 21. 리스크와 대응
+
+| 리스크 | 대응 |
+|---|---|
+| 스펙 에이전트가 문서를 잘못 해석 | 근거 인용 필수, Judge의 `SPEC_ERROR` 판정 경로 |
+| 요구사항 문서가 낡아 현재 의도와 다름 | 문서 불일치로 보고, Judge가 근거가 약하면 `INCONCLUSIVE`. 리포트에서 "문서 갱신 필요"로 안내 |
+| 요구사항 기능이 에이전트 코어를 복잡하게 만듦 | 범위 원칙(§2.1): SpecAgent 입력과 스펙 형식만 확장. `docs_index`는 독립 모듈로 두고 `SO_USE_REQUIREMENT_DOCS`로 끌 수 있게 |
+| 문서가 빈약한 프로젝트 | low 확신도 스펙 + 특성화 테스트로 커버리지 확보. 리포트에 "문서 부족" 명시. 데모 대상은 문서를 충실히 작성 |
+| 테스트 에이전트가 기대값을 구현에 맞춰 바꿈 | 수정 잠금 (R7.5), `spec_ref` 검증 |
+| Judge 오탐 | 문서 인용 형식 검증, 보수적 프롬프트, 확신 없으면 INCONCLUSIVE |
+| 같은 실수 반복 | 테스트별 수정 횟수 제한, 개선 없음 종료 |
+| Hypothesis 테스트가 느림 | `max_examples` 조절, `deadline=None`, 뮤테이션 단계에서는 `max_examples`를 낮춰 실행 |
+| 무료 등급 요청 한도 (에이전트 3개라 호출이 많음) | 루프용은 가벼운 모델, Judge만 상위 모델. RPM 스로틀, 429 백오프, 일일 한도 도달 시 정상 종료, 개발 중 응답 캐시, 가짜 LLM 테스트 (§16.1) |
+| 무료 등급 입력의 데이터 활용 | 실제 LLM은 데모 대상과 공개 가능한 프로젝트에만 사용 |
+| `assert_no_implementation` 오탐으로 정상 문서 차단 | 최소 길이·연속 라인 기준 (§2) |
+| 컨텍스트 폭발 | 도구 결과 요약, 오래된 결과 압축 |
+| 시연 당일 API 장애·한도 소진 | 리플레이 모드 |
+| 뮤턴트 복원 실패 | `finally` 복원 + 원본 해시 검증 |

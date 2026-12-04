@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# 가상환경
+.venv/
+venv/
+
+# 비밀 값, 실행 산출물
+.env
+.env.*
+!.env.example
+runs/
+.llm_cache/
+
+# 프론트엔드
+node_modules/
+
+# 개인 문서
+*.hwp
+*.hwpx
+
+# Claude Code 개인 설정
+.claude/settings.local.json
