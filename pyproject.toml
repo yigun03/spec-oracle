@@ -8,10 +8,19 @@ version = "0.0.1"
 description = "요구사항 문서를 정답 기준으로 테스트를 만들고 검증하는 멀티 에이전트 시스템"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "google-genai>=1.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.7",  # NoDecode
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "coverage>=7.4",
+    "pytest>=8",
+    "hypothesis>=6.100",
+]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["ruff>=0.5"]
 
 [tool.setuptools.packages.find]
 include = ["agent*", "server*"]
@@ -23,3 +32,11 @@ markers = [
     "req(id): 이 테스트가 검증하는 요구사항 ID (예: R7.5)",
     "live: 실제 LLM을 호출하는 테스트. 기본 실행에서 제외한다",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["tests/fixtures", "*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
