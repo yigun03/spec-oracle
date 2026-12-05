@@ -47,7 +47,7 @@
 - [ ] 3.10 [MVP] 실제 LLM으로 데모 대상 실행, 커버리지 상승과 버그 탐지 결과 기록 ✅ **마일스톤 1: 에이전트가 돈다**
 
 ## Phase 4. 멀티 에이전트로 분리
-- [ ] 4.1 [MVP] `docs_index.py`: 문서 탐지와 순위, 요구사항 ID 추출 (§2.1) (R3.6, R3.10)
+- [x] 4.1 [MVP] `docs_index.py`: 문서 탐지와 순위, 요구사항 ID 추출 (§2.1) (R3.6, R3.10)
 - [ ] 4.2 [MVP] `spec_store.py`: 스펙 Pydantic 모델(§8), 근거 인용 문자열 대조(최소 길이 포함), `req_ref` 검증, `conflicts`, 항목 상태(active/invalidated) (R3.3, R3.7, R3.8)
 - [ ] 4.2b [MVP] `tools/spec_tools.py`: `list_interfaces`, `read_interface`, `read_docs`, `list_requirements`, `submit_spec` + 모든 출력에 누수 점검 (R3.1)
 - [ ] 4.3 [MVP] 정보 장벽 테스트: SpecAgent 도구 목록과 출력에 구현이 없는지 (§20)
