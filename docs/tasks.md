@@ -8,12 +8,15 @@
 > **비용**: 실제 LLM 호출은 Gemini 무료 등급만 쓴다 (design §16.1). 자체 테스트는 가짜 LLM으로 돌린다.
 >
 > **전략**: 먼저 단일 에이전트로 루프 전체를 돌게 만든 뒤(Phase 3), 그걸 세 에이전트로 쪼갠다(Phase 4). 단일 에이전트 버전은 버리지 않고 비교 실험의 기준선(single 모드)으로 쓴다.
+>
+> **임시 순서**: 정보 장벽과 근거 검증은 LLM 없이 만들고 테스트할 수 있으므로 먼저 진행한다. 끝나면 체크되지 않은 첫 태스크부터 원래 순서로 돌아간다.
+> 0.1 → 0.2 → 0.3 → 2.6 → 2.7 → 4.1 → 4.2 → 3.1 → 3.2 → 3.3 → 4.2b → 4.3 → 4.6 중 `submit_verdict` 근거 검증 (4.6은 `request_verdict`가 남아 있으므로 체크하지 않는다)
 
 ## Phase 0. 프로젝트 셋업
 - [x] 0.0 [MVP] 개발 하네스: GitHub `yigun03/spec-oracle` 저장소, `.claude/settings.json`의 PostToolUse 훅(`.py` 수정 시 pytest 자동 실행), `.claude/agents/spec-reviewer.md` 검토 서브에이전트, pytest `req`·`live` 마커 등록, 첫 커밋
-- [ ] 0.1 [MVP] `pyproject.toml` (google-genai, pydantic, fastapi, uvicorn, coverage, pytest, hypothesis, ruff), `.env.example`(§16), `.gitignore`(`runs/`, `.env`, `venv`, `.llm_cache/`)
-- [ ] 0.2 [MVP] §5 디렉토리 구조대로 빈 모듈 생성
-- [ ] 0.3 [MVP] `agent/config.py`: `.env` 로드, 설정 Pydantic 모델, 역할별 모델 override, 무료 등급 한도 설정(`SO_LLM_RPM`, `SO_LLM_DAILY_REQUEST_LIMIT`) (N4, N7)
+- [x] 0.1 [MVP] `pyproject.toml` (google-genai, pydantic, fastapi, uvicorn, coverage, pytest, hypothesis, ruff), `.env.example`(§16), `.gitignore`(`runs/`, `.env`, `venv`, `.llm_cache/`)
+- [x] 0.2 [MVP] §5 디렉토리 구조대로 빈 모듈 생성 (`web/`은 8.1에서 Vite로, `demo_targets/`는 1.1에서 만든다)
+- [x] 0.3 [MVP] `agent/config.py`: `.env` 로드, 설정 Pydantic 모델, 역할별 모델 override, 무료 등급 한도 설정(`SO_LLM_RPM`, `SO_LLM_DAILY_REQUEST_LIMIT`) (N4, N7)
 
 ## Phase 1. 데모 대상 ("AI로 만든 프로젝트" 재현)
 - [ ] 1.1 [MVP] `demo_targets/shopcalc/docs/requirements.md` 작성: EARS 형식, 요구사항 ID(R1~R5), 장바구니·할인·쿠폰·배송비·통계 규칙 (§18)
@@ -27,8 +30,8 @@
 - [ ] 2.3 [MVP] `tools/runner.py`: pytest `--junitxml` 실행·파싱, xfail 집계 (R7.1)
 - [ ] 2.4 [MVP] `tools/runner.py`: Hypothesis `Falsifying example` 반례 파싱, 시드 옵션 (R5.3, N3)
 - [ ] 2.5 [MVP] `tools/coverage.py`: `coverage json` 파싱, 함수 단위 커버리지, `dynamic_context = test_function`으로 라인별 관련 테스트 기록 (R8.1, R8.2, §12)
-- [ ] 2.6 [MVP] `tools/analyzer.py`: AST 분석, 우선순위 점수, 트리맵 데이터 (R2.1~R2.3)
-- [ ] 2.7 [MVP] `tools/analyzer.py`: `public_view()` 본문 제거 뷰, `assert_no_implementation()` (최소 길이·연속 라인 기준) (R2.4, §2)
+- [x] 2.6 [MVP] `tools/analyzer.py`: AST 분석, 우선순위 점수, 트리맵 데이터 (R2.1~R2.3)
+- [x] 2.7 [MVP] `tools/analyzer.py`: `public_view()` 본문 제거 뷰, `assert_no_implementation()` (최소 길이·연속 라인 기준) (R2.4, §2)
 - [ ] 2.8 [MVP] 위 도구들의 단위 테스트
 
 ## Phase 3. 단일 에이전트 루프 (기준선)
