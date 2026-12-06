@@ -503,6 +503,11 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop`), `report` |
 
 EventBus: `emit()` → `events.jsonl` append + WebSocket 브로드캐스트. 리플레이는 JSONL을 `ts` 간격 / 속도만큼 sleep하며 같은 WS로 흘려보낸다.
+- **`phase`·`agent` 기본값**: 생략하면 마지막 `phase_changed`(`data.to`)·`agent_switched`(`data.agent`)의 값을 쓴다. 전환 이벤트 자신은 인자보다 `data`의 값을 따른다. 다른 이벤트에 `agent`를 명시해도 현재 에이전트는 바뀌지 않는다.
+- **검증**: 종류·단계·에이전트 이름이 틀리거나 `data`를 JSON으로 바꿀 수 없으면 `ValueError`를 던지고 아무것도 기록하지 않는다(`seq`도 쓰지 않는다). 호출 코드의 실수이므로 바로 드러낸다. `data`의 종류별 키는 아직 검사하지 않는다.
+- **순서**: `seq`는 런 안에서 0부터 1씩 늘고, 여러 스레드에서 불러도 파일 줄 순서, 구독자가 받는 순서와 같다(재진입 가능 잠금 안에서 기록·전달).
+- **구독자**: 동기 콜백이고 잠금 안에서 불리므로 빨리 끝나야 한다. 콜백 안에서 다시 `emit()`해도 된다. 하나가 예외를 던져도 기록과 다른 구독자 전달은 계속한다. 비동기 WebSocket 쪽은 서버(7.2)가 콜백에서 큐에 넣어 처리한다.
+- **읽기**: `read_events()`는 쓰는 도중 끊겨 잘린 **마지막 줄**만 건너뛴다. 중간 줄이 깨졌으면 오류다.
 
 ## 14. 프론트엔드
 
