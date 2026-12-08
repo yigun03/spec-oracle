@@ -276,6 +276,23 @@ class AgentLoop:
 
 **컨텍스트 관리**: 도구 결과는 `for_llm()`에서 요약본만 보낸다(실패 테스트는 이름, 에러 타입, 트레이스백 마지막 15줄, 반례). 메시지가 임계값을 넘으면 오래된 tool_result를 한 줄 요약으로 치환한다. 핵심 상태(커버리지, 남은 미커버 함수, 판정·버그 목록)는 `RunState`에 있으므로 단계 전환이나 압축 시 다시 넣어준다. 컨텍스트를 짧게 유지하는 것은 무료 등급의 분당 토큰 한도 때문에도 중요하다.
 
+**RunState (tasks 3.2)**: 런의 현재 상태(단계, 현재 에이전트, 예산, 커버리지, 테스트 레지스트리, 판정, 버그, 종료 사유)를 모은 객체다.
+- **이벤트로만 바뀐다.** 상태를 바꾸는 메서드는 `apply(event)` 하나뿐이고, `bind(bus)`로 `EventBus` 구독자가 된다. 그래서 `events.jsonl`을 처음부터 다시 적용하면(`RunState.from_events`) 같은 상태가 나온다 (설계 원칙 5, R12). 위 루프 의사코드의 `state.add_tokens(...)`는 실제로는 `bus.emit("budget_update", state.budget_after(agent, tokens))`다. `budget_after`는 다음 누적값을 계산만 하고 상태를 바꾸지 않는다.
+- **테스트 ID**는 pytest node id(`<file>::<name>`, 클래스 안이면 `<file>::<Class>::<name>`)다. `test_written`의 `file`과 `tests[].name`(클래스 안이면 `Class::name`)으로 만든다.
+- **테스트 상태**는 `test_run`의 `outcomes`(테스트 ID → 결과)로 갱신한다. `outcomes`가 없으면 `failures`에 있는 테스트만 실패로 표시한다. 실행되지 않은 테스트의 상태는 그대로 둔다.
+- **수정 횟수 (R7.7)**: 실패 중인 테스트가 `test_written`으로 다시 쓰일 때만 센다. 러너(2.2 `write_test_file`)가 내용이 바뀌지 않은 테스트에 `changed: false`를 주면 세지 않는다. 같은 파일의 다른 테스트를 고치느라 함께 다시 쓰인 테스트까지 세지 않기 위해서다.
+- **수정 허가 (R7.5)**: `TEST_ERROR` 판정은 그 테스트에 수정 허가 한 번을 준다. 실패 중인 테스트를 실제로 다시 쓰면 허가를 쓴 것으로 본다. `modification_block_reason(test_id)`는 실패 중인 스펙 연결 테스트이고 허가가 없으면 거부 이유를, 아니면 `None`을 돌려준다. 실제 차단은 4.8 `write_test_file`이 한다.
+- **테스트 삭제**: `test_written`은 파일 전체를 다시 쓴 결과이므로, 같은 파일에서 이번 목록에 없는 테스트는 레지스트리에서 지운다. 실패 중인 스펙 연결 테스트를 지워서 잠금을 피하는 것은 4.8 `write_test_file`이 막는다.
+- **커버리지 값**은 0~1 비율이다(`coverage_update`의 `total_line`, `total_branch`, `functions`).
+- **xfail로 보는 경우**: `SUSPECTED_BUG`·`INCONCLUSIVE` 판정을 받은 테스트, `spec_invalidated`된 항목을 `spec_ref`로 가리키는 테스트(무효화 뒤에 쓰인 테스트 포함. 유효한 항목으로 바꿔 가리키면 다시 잠금 대상이다). 이들은 `failing_spec_tests`에서 빠진다.
+- **종료 조건 (R14.1) `should_stop(agent)`**: 이미 `run_finished`면 그 사유. 그 밖에는 아래 순서로 처음 맞는 사유를 돌려준다.
+  - `token_budget`: 전체 토큰 ≥ `SO_MAX_TOKENS_BUDGET`
+  - `daily_quota`: `requests_today` ≥ `SO_LLM_DAILY_REQUEST_LIMIT` (설정했을 때만)
+  - `max_iterations`: SpecAgent는 전체 합계 ≥ `SO_MAX_ITER_SPEC_PER_MODULE` × 모듈 수(`project_analyzed`의 파일 수, 0이면 1), TestAgent·단일 에이전트는 ≥ `SO_MAX_ITER_TEST`. Judge는 판정마다 루프 자체의 상한(`SO_MAX_ITER_JUDGE`)만 쓴다.
+  - `coverage_target`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 라인 커버리지 ≥ 목표
+  - `no_progress`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 마지막으로 라인 커버리지가 최고치를 넘거나 버그가 보고된 뒤 TestAgent·단일 에이전트 이터레이션이 `SO_NO_PROGRESS_LIMIT`번 지남
+  - `user_stop`은 서버의 중지 요청을 Orchestrator가 `run_finished`로 발행하는 것으로 처리한다 (7.3).
+
 ### 7.1 LLM 클라이언트 (공급자 중립)
 
 ```python
@@ -505,8 +522,8 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `docs_discovered` | `docs: [{path, kind, rank}]`, `requirement_count` |
 | `spec_submitted` | `function`, `accepted`, `rejected`, 항목 종류별 개수, `req_refs`, `conflicts`, `spec_coverage` |
 | `requirement_status` | `req_id`, `status` (`verified` \| `violated` \| `untested`), `spec_items`, `bugs` |
-| `test_written` | `file`, `kind`, `tests: [{name, target, spec_ref}]` |
-| `test_run` | `passed`, `failed`, `xfailed`, `failures: [{test, kind, message, counterexample?}]` |
+| `test_written` | `file`, `kind`, `tests: [{name, target, spec_ref, changed?}]` — `name`은 클래스 안 테스트면 `Class::name` |
+| `test_run` | `passed`, `failed`, `xfailed`, `failures: [{test, kind, message, counterexample?}]`, `outcomes?: {test_id: passed \| failed \| error \| xfailed \| xpassed \| skipped}` |
 | `property_result` | `test`, `kind`, `examples_tried`, `falsified`, `counterexample?` |
 | `coverage_update` | `total_line`, `total_branch`, `functions: {name: pct}`, `files: {path: {covered, missing}}` |
 | `verdict_requested` | `test`, `spec_ref` |
