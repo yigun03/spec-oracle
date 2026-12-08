@@ -36,7 +36,7 @@
 
 ## Phase 3. 단일 에이전트 루프 (기준선)
 - [x] 3.1 [MVP] `events.py`: 이벤트 모델(§13, `agent` 필드 포함), `EventBus`(JSONL + 구독자) (R12.1)
-- [ ] 3.2 [MVP] `state.py`: `RunState` (phase, 커버리지, 테스트 레지스트리, 버그, 역할별 토큰·이터레이션, 테스트별 수정 횟수)
+- [x] 3.2 [MVP] `state.py`: `RunState` (phase, 커버리지, 테스트 레지스트리, 버그, 역할별 토큰·이터레이션, 테스트별 수정 횟수)
 - [ ] 3.3 [MVP] `tools/registry.py`: 역할별 도구 등록, 공급자 중립 `ToolSpec`(Pydantic → JSON Schema), 디스패치, 예외 → `ToolResult(ok=False)`
 - [ ] 3.4 [MVP] `llm.py`: `LLMClient` 인터페이스, `GeminiClient`(function calling 변환, RPM 스로틀, 429 백오프, 일일 요청 카운터, `llm_wait` 이벤트), `ScriptedLLM`, `CachedLLM`, 역할별 토큰 집계, `llm_log.jsonl` (N5, N7, N8, §7.1)
 - [ ] 3.5 [MVP] `roles.py` + `loop.py`: `AgentRole`, 역할 공통 `AgentLoop` (§7)
