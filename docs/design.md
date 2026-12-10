@@ -451,6 +451,13 @@ def test_total_unchanged_by_zero_quantity_item(items):
 
 모든 도구는 `ToolResult(ok, data, summary, terminal=False)`를 반환하고, 예외를 밖으로 던지지 않는다.
 
+**ToolRegistry (tasks 3.3, `agent/tools/registry.py`)**
+- **도구 정의**: `Tool(name, description, input_model, handler, terminal)`. 입력은 Pydantic 모델(`ToolInput`, 모르는 필드 거부)이고, `ToolSpec.parameters`는 그 JSON Schema다. 도구가 쓰는 객체(SpecStore, DocsIndex 등)는 팩토리 함수가 handler 클로저에 묶으므로 레지스트리는 실행 문맥을 모른다.
+- **역할**: `register(tool, roles)`로 역할(`spec`·`test`·`judge`·`single`)에 연결한다. LLM에는 `schemas_for(role)`만 보인다. 역할에 없는 도구 호출은 등록되지 않은 도구와 같은 메시지로 거부한다(도구 존재 여부를 알려주지 않는다).
+- **디스패치**: `async dispatch(role, name, input)`. 입력 검증 실패, handler 예외, 잘못된 반환값은 모두 `ok=False`가 된다. handler는 동기·비동기 모두 된다.
+- **terminal**: 도구 정의가 정하고, 결과가 성공일 때만 켜진다. 도구가 결과에서 스스로 루프를 끝낼 수 없고, `submit_verdict` 검증 실패는 Judge에게 돌아간다.
+- **역할별 출력 검사**: `set_output_guard(role, guard)`는 그 역할의 **모든** 도구 결과(실패 메시지 포함)를 반환 직전에 JSON 텍스트로 검사한다. 차단되면 내용 없이 `ok=False`만 돌려준다. 검사 자체가 예외를 내면 차단한다. SpecAgent의 누수 점검(§2)은 도구마다가 아니라 여기에 한 번 건다(4.2b). 나중에 추가되는 SpecAgent 도구도 빠짐없이 검사된다.
+
 ### 🔍 SpecAgent
 | 도구 | 입력 | 출력 |
 |---|---|---|
