@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -158,14 +157,40 @@ class ToolRegistry:
         if guard is None:
             return result
         try:
-            text = json.dumps(result.for_llm(), ensure_ascii=False, default=str)
-            reason = guard(text)
+            reason = guard(guard_text(result.for_llm()))
         except Exception as exc:  # 검사가 실패하면 통과시키지 않는다 (fail closed)
             reason = f"출력 검사 오류: {type(exc).__name__}"
         if reason is None:
             return result
         # 차단된 결과의 내용은 돌려주지 않는다
         return ToolResult.fail(f"출력이 차단됐다: {reason}")
+
+
+def guard_text(value: Any) -> str:
+    """출력 검사용 텍스트. 결과 안의 모든 문자열을 **실제 줄바꿈을 살려** 이어 붙인다.
+
+    JSON으로 직렬화하면 문자열 속 줄바꿈이 `\\n`으로 바뀌어 한 줄이 되므로,
+    줄 단위로 비교하는 누수 점검(§2)이 여러 줄 본문을 놓친다. 그래서 문자열을 그대로 꺼낸다.
+    """
+    parts: list[str] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, BaseModel):
+            walk(item.model_dump())
+        elif isinstance(item, Mapping):
+            for key, sub in item.items():
+                parts.append(str(key))
+                walk(sub)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            for sub in item:
+                walk(sub)
+        elif item is not None:
+            parts.append(str(item))
+
+    walk(value)
+    return "\n".join(parts)
 
 
 def _brief(exc: ValidationError) -> str:

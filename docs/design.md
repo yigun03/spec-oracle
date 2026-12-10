@@ -456,7 +456,8 @@ def test_total_unchanged_by_zero_quantity_item(items):
 - **역할**: `register(tool, roles)`로 역할(`spec`·`test`·`judge`·`single`)에 연결한다. LLM에는 `schemas_for(role)`만 보인다. 역할에 없는 도구 호출은 등록되지 않은 도구와 같은 메시지로 거부한다(도구 존재 여부를 알려주지 않는다).
 - **디스패치**: `async dispatch(role, name, input)`. 입력 검증 실패, handler 예외, 잘못된 반환값은 모두 `ok=False`가 된다. handler는 동기·비동기 모두 된다.
 - **terminal**: 도구 정의가 정하고, 결과가 성공일 때만 켜진다. 도구가 결과에서 스스로 루프를 끝낼 수 없고, `submit_verdict` 검증 실패는 Judge에게 돌아간다.
-- **역할별 출력 검사**: `set_output_guard(role, guard)`는 그 역할의 **모든** 도구 결과(실패 메시지 포함)를 반환 직전에 JSON 텍스트로 검사한다. 차단되면 내용 없이 `ok=False`만 돌려준다. 검사 자체가 예외를 내면 차단한다. SpecAgent의 누수 점검(§2)은 도구마다가 아니라 여기에 한 번 건다(4.2b). 나중에 추가되는 SpecAgent 도구도 빠짐없이 검사된다.
+- **역할별 출력 검사**: `set_output_guard(role, guard)`는 그 역할의 **모든** 도구 결과(실패 메시지 포함)를 반환 직전에 `guard_text()` 텍스트(아래)로 검사한다. 차단되면 내용 없이 `ok=False`만 돌려준다. 검사 자체가 예외를 내면 차단한다. SpecAgent의 누수 점검(§2)은 도구마다가 아니라 여기에 한 번 건다(4.2b). 나중에 추가되는 SpecAgent 도구도 빠짐없이 검사된다.
+  - **검사 텍스트** (4.2b에서 수정): 결과를 JSON으로 직렬화하면 문자열 속 줄바꿈이 `\n` 문자로 바뀌어 한 줄이 되므로, 줄 단위로 비교하는 누수 점검이 여러 줄 본문을 놓친다. 그래서 `guard_text()`가 결과 안의 모든 문자열(키 포함)을 **실제 줄바꿈을 살려** 이어 붙인 텍스트를 검사기에 넘긴다.
 
 ### 🔍 SpecAgent
 | 도구 | 입력 | 출력 |
@@ -467,6 +468,14 @@ def test_total_unchanged_by_zero_quantity_item(items):
 | `list_requirements` | `doc?` | 요구사항 ID, 문장, 출처, EARS 여부 |
 | `submit_spec` | `module`, `function`, `preconditions`, `items` | 항목별 수락/거부와 이유 |
 | `finish` | `summary` | 종료 |
+
+**구현 (tasks 4.2b, `agent/tools/spec_tools.py`)**
+- `build_spec_context(root, settings)`: 분석, 원본 소스(누수 색인·공개 뷰 생성에만 쓰고 돌려주지 않음), `ImplementationIndex`(`SO_LEAK_MIN_LINE_CHARS`), `DocsIndex`(`SO_USE_REQUIREMENT_DOCS`, `SO_REQ_ID_PATTERNS`), `SpecStore`(`SO_MIN_QUOTE_CHARS`)를 만든다.
+- `register_spec_tools(registry, ctx, bus)`: 위 5개 도구를 **spec 역할에만** 등록하고, spec 역할 출력 검사로 `leak_guard(index)`를 건다. 차단 이유에는 줄 수만 적고 막힌 내용은 다시 넣지 않는다.
+- `list_interfaces`의 스펙 현황은 `pending`(아직 제출 안 함) / `specified` / `no_spec`.
+- `read_docs`는 `DocsIndex.read`만 쓴다. `.py`, 루트 밖, 탐지되지 않은 경로는 실패.
+- `submit_spec`은 `SpecStore.submit` 결과를 돌려주고, 제출이 받아들여지면(대상 함수가 있으면) `spec_submitted`를 발행한다. `spec_coverage` = 활성 항목이 있는 함수 수 / 공개 함수·메서드 수. `kinds`는 수락된 항목의 종류별 개수다.
+- `finish`(3.6)는 아직 없다. 추가되면 같은 출력 검사를 받는다.
 
 ### 🧪 TestAgent
 | 도구 | 입력 | 출력 |
