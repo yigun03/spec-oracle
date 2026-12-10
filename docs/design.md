@@ -433,6 +433,14 @@ def test_total_unchanged_by_zero_quantity_item(items):
 **`submit_verdict` 입력**: `verdict`, `reasoning`, `evidence_quotes`(목록), 그리고 `SUSPECTED_BUG`일 때 `expected`, `actual`, `repro`(최소 재현 코드 또는 반례).
 **형식 검증**: `SUSPECTED_BUG`는 `evidence_quotes` 중 하나 이상이 문서(요구사항 문서, 설계·지시 문서, README·docs, 독스트링)에서 문자열 대조로 확인되어야 한다(R7.4). 인용 최소 길이 규칙(§8)도 같다. 실패하면 Judge에게 돌려보낸다.
 
+**구현 (tasks 4.6 일부, `agent/tools/verdict.py`)**
+- `validate_verdict(input, docs, analysis, min_quote_chars)`가 오류를 모두 모아 돌려준다.
+  - 모든 판정: `reasoning`이 비어 있지 않고, 빈칸이 아닌 인용이 하나 이상 있어야 한다(R7.4 "판정에 근거 인용을 필수로"). 인용은 모두 최소 길이 이상이어야 한다. 길이와 빈칸 여부는 대조와 같은 정규화(마크다운 강조·공백 제거) 뒤에 잰다.
+  - `SUSPECTED_BUG`: `expected`·`actual`·`repro`가 있어야 하고, 인용 중 하나 이상이 **탐지된 문서**(`DocsIndex`) 또는 **공개 독스트링**에서 확인되어야 한다. 대조는 스펙 저장소와 같은 `quote_in`(마크다운 강조·공백 정규화)이고, 공개 독스트링 목록도 같은 `public_docstrings()`를 쓴다. private 독스트링, 구현 코드, 테스트 출력은 근거가 아니다. 요구사항 문서를 끈 런(R3.10)에서는 그 문서도 근거가 될 수 없다.
+  - 다른 판정은 테스트 코드·실패 출력·구현을 인용해도 된다(무엇이 틀렸는지 가리키는 인용이므로 문서 대조를 하지 않는다).
+- `submit_verdict`는 judge 역할에만 등록하고 `terminal=True`다. 검증에 실패하면 `ok=False`로 오류 목록을 돌려주고 루프는 이어진다. 성공하면 입력과 확인된 인용(`verified_quotes`: 인용, 출처)을 돌려준다.
+- `request_verdict`, 판정 후 처리, `verdict` 이벤트 발행은 판정 중계(4.7)와 함께 만든다. 그래서 4.6은 아직 체크하지 않는다.
+
 **판정 후 처리** (Orchestrator):
 | 판정 | 처리 |
 |---|---|

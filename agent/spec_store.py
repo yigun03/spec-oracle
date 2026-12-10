@@ -139,6 +139,17 @@ def quote_in(quote: str, text: str) -> bool:
     return bool(needle) and needle in normalize_quote(text)
 
 
+def public_docstrings(info: ModuleInfo) -> list[str]:
+    """공개 인터페이스 뷰에 보이는 독스트링만. private 함수의 독스트링은 근거로 쓰지 않는다.
+
+    스펙 항목(§8)과 `SUSPECTED_BUG` 판정(§10)의 근거 대조가 같이 쓴다.
+    """
+    texts = [info.docstring] if info.docstring else []
+    texts += [c.docstring for c in info.classes if c.is_public and c.docstring]
+    texts += [f.docstring for f in info.functions if f.is_public and f.docstring]
+    return texts
+
+
 # ---------------------------------------------------------------------------
 # 저장소
 # ---------------------------------------------------------------------------
@@ -288,12 +299,7 @@ class SpecStore:
         return None if content is None else [content]
 
     def _public_docstrings(self, module: str) -> list[str]:
-        """공개 인터페이스 뷰에 보이는 독스트링만. private 함수의 독스트링은 쓰지 않는다."""
-        info = self._modules[module]
-        texts = [info.docstring] if info.docstring else []
-        texts += [c.docstring for c in info.classes if c.is_public and c.docstring]
-        texts += [f.docstring for f in info.functions if f.is_public and f.docstring]
-        return texts
+        return public_docstrings(self._modules[module])
 
     def _rank(self, source: str) -> int:
         if source == DOCSTRING_SOURCE:
