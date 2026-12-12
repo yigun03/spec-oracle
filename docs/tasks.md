@@ -11,6 +11,7 @@
 >
 > **임시 순서**: 정보 장벽과 근거 검증은 LLM 없이 만들고 테스트할 수 있으므로 먼저 진행한다. 끝나면 체크되지 않은 첫 태스크부터 원래 순서로 돌아간다.
 > 0.1 → 0.2 → 0.3 → 2.6 → 2.7 → 4.1 → 4.2 → 3.1 → 3.2 → 3.3 → 4.2b → 4.3 → 4.6 중 `submit_verdict` 근거 검증 (4.6은 `request_verdict`가 남아 있으므로 체크하지 않는다)
+> 이어서 Phase 1(데모 대상)은 준비 방법이 정해질 때까지 미루고, LLM 없이 만들 수 있는 실행 기반부터 진행한다: 2.1 → 2.2 → 2.3 → 2.4 → 2.5 → 2.8 → Phase 3(3.10 제외) → Phase 4(4.11 제외).
 
 ## Phase 0. 프로젝트 셋업
 - [x] 0.0 [MVP] 개발 하네스: GitHub `yigun03/spec-oracle` 저장소, `.claude/settings.json`의 PostToolUse 훅(`.py` 수정 시 pytest 자동 실행), `.claude/agents/spec-reviewer.md` 검토 서브에이전트, pytest `req`·`live` 마커 등록, 첫 커밋
@@ -25,7 +26,7 @@
 - [ ] 1.4 각 버그가 요구사항 근거와 함께 실제로 재현되는지 손으로 확인
 
 ## Phase 2. 샌드박스와 기본 도구 (LLM 없이)
-- [ ] 2.1 [MVP] `sandbox.py`: 워크스페이스 복사(`BUGS.md`, `.env`, `.git/`, `runs/` 등 제외, §15), venv, 의존성 + pytest/hypothesis/coverage 설치, `run(cmd, timeout)`, 원본 해시 기록 (R1, R13.1, R13.2)
+- [x] 2.1 [MVP] `sandbox.py`: 워크스페이스 복사(`BUGS.md`, `.env`, `.git/`, `runs/` 등 제외, §15), venv, 의존성 + pytest/hypothesis/coverage 설치, `run(cmd, timeout)`, 원본 해시 기록 (R1, R13.1, R13.2)
 - [ ] 2.2 [MVP] `tools/fs.py`: `safe_path`(`tests/generated/conftest.py`, `xfail.json` 쓰기 거부 포함), `read_file`, `write_test_file`(종류별 디렉토리, 문법 검사, `# so:` 메타데이터 파싱) (R4.4, R4.5, R13.3)
 - [ ] 2.3 [MVP] `tools/runner.py`: pytest `--junitxml` 실행·파싱, xfail 집계 (R7.1)
 - [ ] 2.4 [MVP] `tools/runner.py`: Hypothesis `Falsifying example` 반례 파싱, 시드 옵션 (R5.3, N3)

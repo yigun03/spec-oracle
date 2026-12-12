@@ -633,6 +633,14 @@ runs/{run_id}/
 - 타임아웃 시 프로세스 그룹 전체 kill.
 - `BUGS.md`, `.env`, `.git/`, `runs/`, `__pycache__/`, 기존 가상환경 디렉토리는 복사 대상에서 제외한다. (`.git`에는 버그를 심은 커밋 기록이 남아 있을 수 있다)
 
+**구현 메모 (tasks 2.1)**
+- **복사 제외 규칙**: 이름이 `BUGS.md`인 파일(대소문자 무시), `.env`·`.env.*` 파일(`.env.example`은 복사), 비밀값이 흔히 들어가는 `.envrc`·`.netrc`·`.pypirc`는 어느 깊이에 있어도 뺀다. `.git`은 디렉토리든 파일(worktree·서브모듈의 `gitdir:` 포인터)이든 뺀다. `runs`, `__pycache__`와 도구 캐시(`.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.ruff_cache`), `*.egg-info` 디렉토리도 뺀다. 가상환경은 이름이 아니라 `pyvenv.cfg`가 있는 디렉토리로 판별한다. 심볼릭 링크는 원본 밖을 가리킬 수 있으므로 복사하지 않는다. 제외한 경로는 `Sandbox.excluded`에 남긴다.
+- **원본 해시**: 복사한 파일마다 sha256을 `original_hashes.json`에 적는다. 복사 직후의 복사본을 해시하므로 기록은 워크스페이스 내용과 일치한다. `verify_original()`은 원본을 다시 해시해 바뀐 파일·사라진 파일을 돌려준다(REPORT 단계에서 사용, R13.1). 비교 중 사라진 파일도 '사라진 파일'로 센다. 제외 규칙에 걸리는 파일은 비교하지 않는다.
+- **`run(cmd, timeout)`**: 인자 목록만 받는다(셸 문자열 금지). 환경변수는 허용 목록(`PATH`, `HOME`, `LANG`, `LC_*`, `TMPDIR`, `TZ`, Windows의 `SYSTEMROOT` 등)만 넘기고, `PATH` 앞에 venv의 `bin`을 붙이고 `VIRTUAL_ENV`를 설정한다. 그래서 API 키 같은 다른 변수는 어떤 이름이든 넘어가지 않는다. `GIT_CEILING_DIRECTORIES=runs/{run_id}`를 넣어 git이 런 디렉토리 위의 저장소(SpecOracle 자신 등)를 찾아 올라가 이력을 읽지 못하게 한다. 새 세션(프로세스 그룹)으로 띄우고, 타임아웃이면 그룹 전체에 `SIGKILL`을 보낸 뒤 남은 출력을 최대 5초만 기다린다(그룹을 벗어난 손자가 파이프를 물고 있어도 돌아온다). 실행 파일이 없는 등의 오류도 예외 대신 `RunResult(returncode=None, error=...)`로 돌려준다. stdout·stderr는 각각 끝부분 1MB까지만 보관한다.
+- **venv와 설치 (`setup_venv`)**: `runs/{run_id}/venv`를 SpecOracle을 실행한 파이썬으로 만든다. 설치 순서는 `requirements.txt`가 있으면 `pip install -r`, `setup.py`나 `[project]`·`[build-system]`이 있는 `pyproject.toml`이 있으면 `pip install -e .`(도구 설정만 있는 pyproject는 설치하지 않는다. `setup.py` 감지는 R1.2의 '또는 pyproject.toml'을 넓힌 것이다)(뮤테이션이 워크스페이스 파일을 고치므로 편집 가능 설치여야 한다), 마지막으로 `pytest`, `hypothesis`, `coverage`. 단계마다 타임아웃(기본 600초)을 걸고, 하나라도 실패하면 그 단계의 명령과 출력 끝부분을 담은 `SetupResult(ok=False)`를 돌려준다. 런 중단과 UI 표시(R1.3)는 Orchestrator(3.7)가 한다.
+- **이벤트**: 샌드박스는 이벤트를 발행하지 않는다. 결과를 돌려받은 Orchestrator가 SETUP 단계의 이벤트로 남긴다. `Sandbox.excluded`에는 `BUGS.md`의 경로가 들어 있으므로 이벤트나 프롬프트에 그대로 싣지 않는다(개수만).
+- **한계**: R13.1의 분리는 실행 위치(cwd)와 복사본에 대한 것이다. 생성 테스트는 임의 코드이므로 절대 경로로 원본이나 `HOME` 아래 파일을 읽는 것까지 막지는 못한다. 파일시스템 격리는 확장 과제 R13.4(Docker)의 몫이다. 정상 종료한 명령이 남긴 백그라운드 프로세스는 정리하지 않는다.
+
 ## 16. 설정 (`.env.example`)
 
 ```
