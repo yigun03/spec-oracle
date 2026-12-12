@@ -510,6 +510,15 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 - `safe_path()`: 모든 경로를 workspace 기준으로 resolve. 쓰기는 `tests/generated/` 하위만 (R13.3).
 - SpecAgent 도구 출력은 `assert_no_implementation()` 통과 필수 (2장).
 
+**구현 메모 — 파일 도구 (tasks 2.2, `agent/tools/fs.py`)**
+- **`safe_path(workspace, path, write=False)`**: 심볼릭 링크와 `..`를 푼 실제 위치로 판단하고, 워크스페이스 밖이면 `PathError`를 던진다(도구가 `ok=False`로 바꾼다). `write=True`면 `tests/generated/` 아래만 되고, `conftest.py`·`xfail.json`·`__init__.py`는 깊이와 대소문자에 상관없이 거부한다. `conftest.py`는 어느 하위 폴더에 있어도 pytest가 읽어 xfail 처리와 수집을 바꿀 수 있고, `__init__.py`는 러너의 모듈 이름 규칙(2.3)을 바꾼다.
+- **`read_file`**: 라인 번호를 붙여 한 번에 최대 400줄을 돌려주고, 남은 줄이 있으면 다음 `start_line`을 알려준다.
+- **`write_test_file`**: `filename`은 소문자 `test_*.py` 이름만 받는다(폴더는 `kind`가 정한다. 대소문자만 다른 이름이 같은 파일에 두 테스트 ID를 만들지 않게 한다). 저장 전에 문법을 검사하고(R4.5), 하나라도 틀리면 아무것도 쓰지 않는다.
+- **테스트로 인정하는 형태**: 모듈 최상위, 또는 상속이 없는 `Test*` 클래스 바로 아래의 `def test*`만 된다. 그 밖의 방법으로 pytest가 수집할 테스트를 만드는 형태는 거부한다: 블록(`if`·`try` 등) 안의 정의, `test*`·`Test*` 이름에 대입·삭제·import, 다른 이름의 클래스 안의 테스트(unittest 포함), `__test__`, `import *`, 다른 테스트 파일 import, 같은 이름의 중복. 메타데이터가 없는 테스트와 어떤 테스트에도 붙지 않은 `# so:` 주석도 거부한다. 등록되지 않는 테스트가 생기면 수정 잠금(R7.5)을 피해 갈 수 있기 때문이다. `globals()` 조작처럼 정적으로 알 수 없는 것은 러너(2.3)가 실행된 테스트와 파일의 테스트 목록을 대조해 알린다. Hypothesis 상태 기계 테스트는 지원하지 않는다.
+- **메타데이터**: 키는 `kind`, `target`, `spec_ref`, `oracle`. `kind`는 저장하는 종류와 같아야 하고 `target`은 필수다. 특성화 테스트는 `oracle=implementation`이 필수이고 `spec_ref`를 달 수 없다. 다른 종류에는 `oracle`을 쓸 수 없다. `spec_ref`가 있어야 하는지와 실제로 존재하는지는 4.5, 수정 잠금은 4.8에서 더한다.
+- **`changed`**: 테스트 함수뿐 아니라 그 테스트가 이름으로 참조하는 같은 파일의 상수·헬퍼·import·fixture·다른 테스트까지 따라가 비교한다. 기대값을 상수로 빼서 고치는 것도 수정으로 센다. 참조하는 값을 바꿀 수 있는 문장(`_ = E.append(5)`, `E["a"] = 3`, 모르는 데코레이터)도 넣는다. 이름을 묶지 않는 최상위 문장(`settings.register_profile(...)` 등), `setup_*`·`teardown_*`·`pytest_*` 함수, autouse fixture, `pytestmark`는 파일의 모든 테스트에 영향을 주는 것으로 본다. 애매하면 "바뀌었다"로 센다. 주석과 서식만 바뀌면 수정이 아니다. 한계: import한 모듈의 값을 대입문 안에서 바꾸는 코드와 다른 파일(`strategies.py` 등, 5.2)의 변경은 잡지 못한다.
+- **이벤트**: 저장에 성공하면 `test_written`을 발행한다.
+
 ## 12. 뮤테이션 엔진 — R9
 
 `ast.NodeTransformer`로 한 번에 한 곳만 바꾼다.
