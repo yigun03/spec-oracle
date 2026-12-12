@@ -519,6 +519,18 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 - **`changed`**: 테스트 함수뿐 아니라 그 테스트가 이름으로 참조하는 같은 파일의 상수·헬퍼·import·fixture·다른 테스트까지 따라가 비교한다. 기대값을 상수로 빼서 고치는 것도 수정으로 센다. 참조하는 값을 바꿀 수 있는 문장(`_ = E.append(5)`, `E["a"] = 3`, 모르는 데코레이터)도 넣는다. 이름을 묶지 않는 최상위 문장(`settings.register_profile(...)` 등), `setup_*`·`teardown_*`·`pytest_*` 함수, autouse fixture, `pytestmark`는 파일의 모든 테스트에 영향을 주는 것으로 본다. 애매하면 "바뀌었다"로 센다. 주석과 서식만 바뀌면 수정이 아니다. 한계: import한 모듈의 값을 대입문 안에서 바꾸는 코드와 다른 파일(`strategies.py` 등, 5.2)의 변경은 잡지 못한다.
 - **이벤트**: 저장에 성공하면 `test_written`을 발행한다.
 
+**구현 메모 — 테스트 실행 (tasks 2.3, `agent/tools/runner.py`)**
+- **실행 명령**: 샌드박스 venv의 `python -m pytest`를 `sandbox.run()`으로 실행한다. 결과는 `runs/{run_id}/reports/junit.xml`(`--junitxml`, `junit_family=xunit1`)에서 읽는다. 이전 결과를 잘못 읽지 않도록 실행 전에 지운다.
+- **설정 격리**: pytest는 설정 파일을 상위 폴더까지 찾아 올라가므로, 그대로 두면 `runs/` 위의 SpecOracle `pyproject.toml`을 읽는다. 대상의 설정도 그대로 쓰면 `addopts`·`required_plugins`가 없는 플러그인을 요구하거나 `norecursedirs`가 생성 테스트 폴더를 건너뛰게 할 수 있다. 그래서 `reports/pytest.ini`를 새로 만들어 `-c`로 지정하고, 대상 프로젝트 루트의 설정에서는 import와 실행에 꼭 필요한 `pythonpath`와 `asyncio_mode`만 옮겨 온다. `--rootdir`·`--confcutdir`는 워크스페이스로 고정한다. 대상 루트의 `conftest.py`는 fixture 때문에 그대로 읽는다.
+- **`--import-mode=importlib`**: 종류별 폴더에 같은 이름의 파일이 있어도 충돌하지 않는다.
+- **테스트 ID**: 파라미터(`[...]`)를 뗀 node id로 모은다. 경우마다 결과가 다르면 `failed > error > xpassed > xfailed > passed > skipped` 순으로 나쁜 쪽을 쓴다. teardown 오류도 `error`다.
+- **xfail 집계**: JUnit의 `pytest.xfail`은 `xfailed`, `[XPASS(strict)]` 실패와 출력 요약의 `XPASS`는 `xpassed`로 센다.
+- **수집 실패**: import 오류 등으로 파일을 못 읽으면 그 파일의 모든 테스트를 `error`로 표시하고, 다른 파일은 계속 실행한다. `importorskip` 등으로 파일 전체를 건너뛰면 모두 `skipped`다.
+- **실행되지 않은 테스트**: 실행 대상에 있는데 결과가 없는 테스트는 `not_run`으로 요약에 알린다. 대상의 `conftest.py`가 빼거나 도중에 `pytest.exit()`로 끝난 경우다. 통과한 것으로 오해하지 않게 하기 위해서다.
+- **미등록 테스트**: 실행됐지만 파일의 테스트 목록(`list_test_names`)에 없는 ID는 `unregistered`로 알린다(2.2의 정적 검사를 피한 경우).
+- **실행 자체의 실패**: 타임아웃, 비정상 종료, 설정 오류, 실행할 테스트 없음은 `ok=False`이고 `test_run`을 발행하지 않는다(테스트 상태를 바꾸지 않는다). 타임아웃이면 마지막으로 시작한 테스트를 알려준다.
+- **도구 `run_tests`**: `paths`(파일·폴더·node id)와 `kind` 중 하나만 받고, 둘 다 없으면 전부 실행한다. 대상은 `tests/generated/` 안으로 제한한다. 이벤트 루프를 막지 않도록 별도 스레드에서 실행한다. 실패는 한 번에 10건까지 자세히 돌려준다. 출력의 런 디렉토리 절대 경로는 지운다. 대상의 기존 테스트로 재는 baseline(R1.4)은 3.7에서 다룬다.
+
 ## 12. 뮤테이션 엔진 — R9
 
 `ast.NodeTransformer`로 한 번에 한 곳만 바꾼다.

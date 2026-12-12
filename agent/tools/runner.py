@@ -1,1 +1,509 @@
-"""pytest 실행과 결과 파싱 (tasks 2.3, 2.4)."""
+"""pytest 실행과 결과 파싱 (tasks 2.3, R7.1). design §9, §11.
+
+생성 테스트를 샌드박스에서 실행하고 JUnit XML을 읽어 테스트별 결과로 바꾼다.
+대상 프로젝트나 상위 폴더의 설정에 결과가 흔들리지 않도록 pytest 설정을 고정한다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import configparser
+import re
+import shlex
+import tomllib
+import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from agent.events import AgentName, EventBus
+from agent.sandbox import RunResult, Sandbox
+from agent.state import TestOutcome
+from agent.tools.fs import GENERATED_DIR, PathError, TestKind, list_test_names, safe_path
+from agent.tools.registry import Tool, ToolInput, ToolRegistry, ToolResult
+
+REPORTS_DIR = "reports"
+TRACEBACK_LINES = 15  # design §7
+MAX_MESSAGE_CHARS = 500
+MAX_REPORTED_FAILURES = 10
+FINISHED_EXIT_CODES = (0, 1, 5)  # 5: 통과·실패한 테스트가 없다 (모두 건너뛴 경우 포함)
+# 대상의 설정에서 옮겨 오는 항목. 나머지는 결과를 왜곡하거나 실행을 막을 수 있어 버린다.
+KEPT_OPTIONS = ("pythonpath", "asyncio_mode")
+
+# 같은 테스트의 여러 경우(파라미터, teardown)를 합칠 때 앞에 있는 결과가 이긴다.
+SEVERITY: tuple[TestOutcome, ...] = (
+    "failed",
+    "error",
+    "xpassed",
+    "xfailed",
+    "passed",
+    "skipped",
+)
+STRICT_XPASS = "[XPASS(strict)]"
+XPASS_PREFIX = "XPASS "
+FIXTURE_ERROR_RE = re.compile(r'failed on (?:setup|teardown) with "(.*)"', re.DOTALL)
+STARTED_LINE_RE = re.compile(r"^(\S+\.py::.+?)\s*$")
+ERROR_TYPE_RE = re.compile(r"([A-Za-z_][\w.]*)(?::|\n|$)")
+
+
+class TestFailure(BaseModel):
+    """실패하거나 오류가 난 경우 하나."""
+
+    __test__ = False
+
+    test: str  # 테스트 ID (파라미터 제외)
+    case: str  # 파라미터까지 포함한 node id
+    kind: str
+    outcome: TestOutcome
+    error_type: str
+    message: str
+    traceback: str  # 마지막 몇 줄
+
+
+class TestReport(BaseModel):
+    """pytest 실행 한 번의 결과. 실행 자체가 실패하면 `error`에 이유가 있다."""
+
+    __test__ = False
+
+    outcomes: dict[str, TestOutcome] = {}
+    failures: list[TestFailure] = []
+    unregistered: list[str] = []  # 실행됐지만 파일에서 찾을 수 없는 테스트
+    not_run: list[str] = []  # 실행 대상인데 결과가 없는 테스트
+    duration_sec: float = 0.0
+    timed_out: bool = False
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """pytest가 끝까지 실행됐는지. 테스트 실패는 정상 실행이다."""
+        return self.error is None
+
+    def count(self, *outcomes: TestOutcome) -> int:
+        """해당 결과인 테스트 수."""
+        return sum(1 for value in self.outcomes.values() if value in outcomes)
+
+    def event_data(self) -> dict[str, Any]:
+        """`test_run` 이벤트 데이터 (design §13)."""
+        return {
+            "passed": self.count("passed"),
+            "failed": self.count("failed", "error"),
+            "xfailed": self.count("xfailed"),
+            "failures": [
+                {"test": f.test, "kind": f.kind, "message": f.message} for f in self.failures
+            ],
+            "outcomes": dict(self.outcomes),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 결과 파싱
+# ---------------------------------------------------------------------------
+
+
+def parse_junit(xml_text: str, workspace: Path, stdout: str = "") -> TestReport:
+    """JUnit XML을 테스트별 결과로 바꾼다. 깨진 XML이면 `ET.ParseError`를 던진다.
+
+    비엄격 xpass는 JUnit에 통과로만 남으므로 `-rX` 출력(`stdout`)에서 찾는다.
+    """
+    root = ET.fromstring(xml_text)
+    xpass_lines = [
+        line.removeprefix(XPASS_PREFIX)
+        for line in stdout.splitlines()
+        if line.startswith(XPASS_PREFIX)
+    ]
+    found: dict[str, list[TestOutcome]] = {}
+    failures: list[TestFailure] = []
+    unregistered: set[str] = set()
+    names_by_file: dict[str, list[str]] = {}
+
+    for element in root.iter("testcase"):
+        file = element.get("file", "").replace("\\", "/")
+        name = element.get("name", "")
+        if file not in names_by_file:
+            names_by_file[file] = _names_in(workspace, file)
+        failure = _failure_element(element)
+        if not element.get("classname"):  # 파일을 수집하지 못했거나 통째로 건너뛰었다
+            outcome = _outcome(element, failure, xpassed=False)
+            tests = [f"{file}::{known}" for known in names_by_file[file]]
+            for test in tests:
+                found.setdefault(test, []).append(outcome)
+            test = case = file
+        else:
+            scope = _class_scope(element.get("classname", ""), file)
+            case = "::".join([file, *scope, name])
+            test = "::".join([file, *scope, name.split("[", 1)[0]])
+            # 파라미터에 " - "가 들어갈 수 있으므로 줄을 자르지 않고 앞부분을 비교한다
+            xpassed = any(line == case or line.startswith(f"{case} - ") for line in xpass_lines)
+            outcome = _outcome(element, failure, xpassed)
+            found.setdefault(test, []).append(outcome)
+            if test.removeprefix(f"{file}::") not in names_by_file[file]:
+                unregistered.add(test)
+        if failure is not None and outcome in ("failed", "error"):
+            failures.append(_failure(failure, test, case, outcome, workspace))
+
+    return TestReport(
+        outcomes={test: min(seen, key=SEVERITY.index) for test, seen in found.items()},
+        failures=failures,
+        unregistered=sorted(unregistered),
+    )
+
+
+def _failure_element(element: ET.Element) -> ET.Element | None:
+    failure = element.find("failure")
+    return failure if failure is not None else element.find("error")
+
+
+def _outcome(element: ET.Element, failure: ET.Element | None, xpassed: bool) -> TestOutcome:
+    if failure is not None:
+        if failure.tag == "error":
+            return "error"
+        return "xpassed" if failure.get("message", "").startswith(STRICT_XPASS) else "failed"
+    skipped = element.find("skipped")
+    if skipped is not None:
+        return "xfailed" if skipped.get("type") == "pytest.xfail" else "skipped"
+    return "xpassed" if xpassed else "passed"
+
+
+def _class_scope(classname: str, file: str) -> list[str]:
+    """`tests.generated.example.test_a.TestCart` → `["TestCart"]`."""
+    module = file.removesuffix(".py").replace("/", ".")
+    return [part for part in classname.removeprefix(module).split(".") if part]
+
+
+def _names_in(workspace: Path, file: str) -> list[str]:
+    try:
+        return list_test_names(safe_path(workspace, file).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, PathError):
+        return []
+
+
+def _failure(
+    element: ET.Element, test: str, case: str, outcome: TestOutcome, workspace: Path
+) -> TestFailure:
+    text = _strip_workspace(element.text or "", workspace)
+    message = _strip_workspace(element.get("message", ""), workspace)
+    if test == case and "::" not in test:  # 수집 실패는 message가 늘 같아서 본문의 오류를 쓴다
+        errors = [line[1:].strip() for line in text.splitlines() if line.startswith("E  ")]
+        message = errors[-1] if errors else message
+    return TestFailure(
+        test=test,
+        case=case,
+        kind=_kind_of(test),
+        outcome=outcome,
+        error_type=_error_type(message),
+        message=_clip(message),
+        traceback="\n".join(text.splitlines()[-TRACEBACK_LINES:]),
+    )
+
+
+def _strip_workspace(text: str, workspace: Path) -> str:
+    """런 디렉토리의 절대 경로를 지운다."""
+    for root in {workspace.resolve(), workspace}:
+        for parent in (root, root.parent):
+            text = text.replace(f"{parent}/", "").replace(f"{parent}\\", "")
+            text = text.replace(str(parent), ".")
+    return text
+
+
+def _error_type(message: str) -> str:
+    """메시지 앞의 예외 이름. pytest는 `assert` 실패에서 이름을 생략하기도 한다."""
+    if wrapped := FIXTURE_ERROR_RE.match(message):
+        message = wrapped.group(1)
+    if message.startswith("assert"):
+        return "AssertionError"
+    match = ERROR_TYPE_RE.match(message)
+    return match.group(1) if match else "Error"
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= MAX_MESSAGE_CHARS else f"{text[:MAX_MESSAGE_CHARS]}…"
+
+
+def _kind_of(test: str) -> str:
+    """`tests/generated/<kind>/...`의 종류."""
+    parts = test.removeprefix(f"{GENERATED_DIR}/").split("/")
+    return parts[0] if len(parts) > 1 else ""
+
+
+# ---------------------------------------------------------------------------
+# 실행
+# ---------------------------------------------------------------------------
+
+
+class PytestRunner:
+    """샌드박스에서 생성 테스트를 실행한다."""
+
+    def __init__(
+        self, sandbox: Sandbox, timeout: float = 120, python: str | Path | None = None
+    ) -> None:
+        self.sandbox = sandbox
+        self.timeout = timeout
+        self.python = str(python or sandbox.python)
+
+    @property
+    def reports_dir(self) -> Path:
+        """결과 파일을 두는 곳. 워크스페이스 밖이라 에이전트가 쓸 수 없다."""
+        return self.sandbox.run_dir / REPORTS_DIR
+
+    def run(self, targets: Sequence[str], timeout: float | None = None) -> TestReport:
+        """`targets`(워크스페이스 기준 경로나 node id)를 실행하고 결과를 돌려준다."""
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        junit = self.reports_dir / "junit.xml"
+        junit.unlink(missing_ok=True)
+        result = self.sandbox.run(self.command(targets, junit), timeout or self.timeout)
+        report = self._report(result, junit)
+        if report.ok:
+            expected = expected_tests(self.sandbox.workspace, targets)
+            report.not_run = sorted(expected - set(report.outcomes))
+            if not report.outcomes and not report.failures:
+                report.error = "실행된 테스트가 없다"
+        return report
+
+    def command(self, targets: Sequence[str], junit: Path) -> list[str]:
+        """pytest 실행 명령. 상위 폴더와 대상의 실행 옵션이 끼어들지 못하게 고정한다."""
+        return [
+            self.python,
+            "-u",  # 타임아웃으로 죽어도 어느 테스트를 돌리던 중인지 출력에 남긴다
+            "-m",
+            "pytest",
+            f"--rootdir={self.sandbox.workspace}",
+            f"--confcutdir={self.sandbox.workspace}",
+            "-c",
+            str(self._config_file()),
+            "--import-mode=importlib",
+            "--continue-on-collection-errors",
+            "-p",
+            "no:cacheprovider",
+            "-v",
+            "-rX",
+            "--tb=short",
+            "--color=no",
+            f"--junitxml={junit}",
+            *targets,
+        ]
+
+    def _config_file(self) -> Path:
+        path = self.reports_dir / "pytest.ini"
+        path.write_text(build_pytest_ini(self.sandbox.workspace), encoding="utf-8")
+        return path
+
+    def _report(self, result: RunResult, junit: Path) -> TestReport:
+        if result.timed_out:
+            started = _last_started(result.stdout)
+            hint = f" 마지막으로 시작한 테스트: {started}" if started else ""
+            return TestReport(
+                error=f"{result.error}.{hint}", timed_out=True, duration_sec=result.duration_sec
+            )
+        if result.error is not None:
+            return TestReport(error=result.error, duration_sec=result.duration_sec)
+        if result.returncode not in FINISHED_EXIT_CODES:
+            return TestReport(error=self._crash(result), duration_sec=result.duration_sec)
+        try:
+            report = parse_junit(
+                junit.read_text(encoding="utf-8"), self.sandbox.workspace, result.stdout
+            )
+        except (OSError, ET.ParseError) as exc:
+            return TestReport(
+                error=f"결과 파일을 읽지 못했다: {exc}\n{self._crash(result)}",
+                duration_sec=result.duration_sec,
+            )
+        report.duration_sec = result.duration_sec
+        return report
+
+    def _crash(self, result: RunResult) -> str:
+        output = "\n".join(part for part in (result.stdout, result.stderr) if part.strip())
+        tail = "\n".join(output.splitlines()[-TRACEBACK_LINES:])
+        text = f"pytest가 비정상 종료했다 (코드 {result.returncode})\n{tail}"
+        return _strip_workspace(text, self.sandbox.workspace)
+
+
+def build_pytest_ini(workspace: Path) -> str:
+    """실행에 쓸 pytest 설정. 대상의 설정에서는 `KEPT_OPTIONS`만 가져온다."""
+    target = read_pytest_options(workspace)
+    lines = [
+        "[pytest]",
+        "python_files = test_*.py",
+        "python_classes = Test",
+        "python_functions = test",
+        "norecursedirs = __pycache__",
+        "junit_family = xunit1",
+    ]
+    for name in KEPT_OPTIONS:
+        value = target.get(name)
+        if not value:
+            continue
+        if name == "pythonpath":  # 설정 파일의 위치가 달라지므로 절대 경로로 바꾼다
+            parts = shlex.split(value) if isinstance(value, str) else [str(v) for v in value]
+            value = " ".join(shlex.quote(str((workspace / part).resolve())) for part in parts)
+        lines.append(f"{name} = {value}")
+    return "\n".join(lines) + "\n"
+
+
+def read_pytest_options(workspace: Path) -> dict[str, Any]:
+    """대상 프로젝트 **루트**의 pytest 설정. 상위 폴더는 보지 않는다. 없으면 빈 사전."""
+    for name in ("pytest.toml", ".pytest.toml"):
+        if (workspace / name).is_file():
+            return _read_toml(workspace / name).get("pytest", {})
+    for name in ("pytest.ini", ".pytest.ini"):
+        if (workspace / name).is_file():
+            return _read_ini(workspace / name, "pytest") or {}
+    tool = _read_toml(workspace / "pyproject.toml").get("tool", {}).get("pytest")
+    if tool is not None:
+        return tool.get("ini_options", tool)
+    for name, section in (("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
+        options = _read_ini(workspace / name, section)
+        if options is not None:
+            return options
+    return {}
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def _read_ini(path: Path, section: str) -> dict[str, Any] | None:
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        return None
+    return dict(parser[section]) if parser.has_section(section) else None
+
+
+def expected_tests(workspace: Path, targets: Sequence[str]) -> set[str]:
+    """실행 대상에 들어 있는 테스트 ID."""
+    root = workspace.resolve()
+    found: set[str] = set()
+    for target in targets:
+        file, _, name = target.partition("::")
+        base = name.split("[", 1)[0]
+        path = root / file
+        files = sorted(path.rglob("test_*.py")) if path.is_dir() else [path]
+        for item in files:
+            rel = item.relative_to(root).as_posix()
+            found |= {
+                f"{rel}::{test}"
+                for test in _names_in(workspace, rel)
+                if not base or test == base or test.startswith(f"{base}::")
+            }
+    return found
+
+
+def _last_started(stdout: str) -> str | None:
+    """`-v` 출력의 마지막 줄이 결과 없이 끝났으면 그 테스트가 실행 중이던 것이다."""
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    match = STARTED_LINE_RE.match(lines[-1]) if lines else None
+    return match.group(1) if match else None
+
+
+def resolve_targets(workspace: Path, paths: Sequence[str] | None, kind: str | None) -> list[str]:
+    """실행 대상을 검사해 워크스페이스 기준 경로로 바꾼다. 잘못되면 `PathError`."""
+    if paths and kind:
+        raise PathError("paths와 kind는 하나만 쓴다")
+    if not paths:
+        paths = [f"{GENERATED_DIR}/{kind}" if kind else GENERATED_DIR]
+        if not any((workspace / paths[0]).rglob("test_*.py")):
+            raise PathError(f"{paths[0]}에 테스트가 없다. 먼저 write_test_file로 작성한다")
+    root = workspace.resolve()
+    targets = []
+    for item in paths:
+        file, separator, name = item.partition("::")
+        resolved = safe_path(workspace, file)
+        if not resolved.is_relative_to(root / GENERATED_DIR):
+            raise PathError(f"{GENERATED_DIR}/ 안의 테스트만 실행할 수 있다: {item}")
+        if not resolved.exists():
+            raise PathError(f"파일이 없다: {file}")
+        rel = resolved.relative_to(root).as_posix()
+        if separator:
+            base = name.split("[", 1)[0]
+            known = _names_in(workspace, rel)
+            if not any(test == base or test.startswith(f"{base}::") for test in known):
+                raise PathError(f"{rel}에 없는 테스트다: {name}")
+        targets.append(f"{rel}{separator}{name}")
+    return targets
+
+
+# ---------------------------------------------------------------------------
+# 도구
+# ---------------------------------------------------------------------------
+
+
+class RunTestsInput(ToolInput):
+    """`run_tests` 입력."""
+
+    paths: list[str] | None = Field(
+        None, description="실행할 파일, 폴더, 테스트 ID(`파일::이름`). 비우면 전부"
+    )
+    kind: TestKind | None = Field(None, description="이 종류의 테스트만 실행")
+
+
+def report_result(report: TestReport) -> ToolResult:
+    """실행 결과를 LLM에 보낼 요약으로 바꾼다."""
+    if not report.ok:
+        return ToolResult.fail(f"테스트를 실행하지 못했다: {report.error}")
+    counts = Counter(report.outcomes.values())
+    labels = {
+        "passed": "통과",
+        "failed": "실패",
+        "error": "오류",
+        "xfailed": "xfail",
+        "xpassed": "xpass",
+        "skipped": "건너뜀",
+    }
+    parts = [f"{label} {counts[key]}" for key, label in labels.items() if counts[key]]
+    data: dict[str, Any] = {
+        "counts": dict(counts),
+        "failures": [f.model_dump(exclude={"kind"}) for f in report.failures],
+    }
+    omitted = len(report.failures) - MAX_REPORTED_FAILURES
+    if omitted > 0:
+        data["failures"] = data["failures"][:MAX_REPORTED_FAILURES]
+        data["omitted_failures"] = omitted
+    if report.unregistered:
+        data["unregistered"] = report.unregistered
+        parts.append(f"등록되지 않은 테스트 {len(report.unregistered)}")
+    if report.not_run:
+        data["not_run"] = report.not_run
+        parts.append(f"실행되지 않은 테스트 {len(report.not_run)}")
+    if report.count("xpassed"):
+        data["xpassed"] = sorted(t for t, o in report.outcomes.items() if o == "xpassed")
+    summary = ", ".join(parts) or "수집하지 못한 파일이 있다"
+    return ToolResult(ok=True, summary=f"{summary} ({report.duration_sec:.1f}초)", data=data)
+
+
+def register_runner_tools(
+    registry: ToolRegistry,
+    runner: PytestRunner,
+    bus: EventBus,
+    roles: Iterable[AgentName] = ("test", "single"),
+) -> None:
+    """`run_tests`를 등록한다. 실패 출력에 구현이 보이므로 spec 역할은 거부한다."""
+    role_set = set(roles)
+    if "spec" in role_set:
+        raise ValueError("SpecAgent에는 테스트 실행 도구를 줄 수 없다")
+
+    async def run_tests(args: RunTestsInput) -> ToolResult:
+        try:
+            targets = resolve_targets(runner.sandbox.workspace, args.paths, args.kind)
+        except PathError as exc:
+            return ToolResult.fail(str(exc))
+        report = await asyncio.to_thread(runner.run, targets)
+        if report.ok:
+            bus.emit("test_run", report.event_data())
+        return report_result(report)
+
+    registry.register(
+        Tool(
+            "run_tests",
+            "생성한 테스트를 실행하고 통과·실패 수와 실패 내용을 돌려준다.",
+            RunTestsInput,
+            run_tests,
+        ),
+        role_set,
+    )
