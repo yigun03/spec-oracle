@@ -1,4 +1,7 @@
-"""pytest 실행과 결과 파싱 (tasks 2.3, R7.1, design §11). 실제 pytest를 샌드박스에서 돌린다."""
+"""pytest 실행과 결과 파싱, 반례 추출 (tasks 2.3, 2.4, design §9, §11).
+
+실제 pytest를 샌드박스에서 돌린다.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from agent.tools.registry import ToolRegistry, ToolResult
 from agent.tools.runner import (
     MAX_REPORTED_FAILURES,
     PytestRunner,
+    parse_counterexamples,
     parse_junit,
     read_pytest_options,
     register_runner_tools,
@@ -287,6 +291,136 @@ def test_dynamic_tests_are_reported_as_unregistered(env: Env) -> None:
 
 def test_parse_handles_empty_suite(tmp_path: Path) -> None:
     assert parse_junit("<testsuites><testsuite/></testsuites>", tmp_path).outcomes == {}
+
+
+# -- Hypothesis 반례 ---------------------------------------------------------
+
+PROPERTY = """\
+from hypothesis import example, given, strategies as st
+
+@given(x=st.integers(), s=st.text())
+def test_small(x, s):
+    assert x < 10
+
+@given(x=st.integers())
+def test_two_bugs(x):
+    if x > 100:
+        raise ValueError("크다")
+    if x < -100:
+        raise KeyError("작다")
+
+@example(x=7)
+@given(x=st.integers())
+def test_explicit(x):
+    assert x != 7
+
+@given(st.data())
+def test_draw(data):
+    assert data.draw(st.integers()) < 3
+
+@given(s=st.just("a\\n)\\nFailing test case: z("))
+def test_tricky(s):
+    assert 0
+"""
+
+
+@pytest.mark.req("R5.3")
+def test_minimal_counterexamples_from_real_hypothesis(env: Env) -> None:
+    env.add(PROPERTY, "property/test_p.py")
+    report = env.runner.run(["tests/generated"])
+    found = {f.test.split("::")[1]: f.counterexamples for f in report.failures}
+    assert found["test_small"][0].args == {"x": "10", "s": "''"}
+    assert found["test_small"][0].text.startswith("test_small(\n    x=10,")
+    assert sorted(c.args["x"] for c in found["test_two_bugs"]) == ["-101", "101"]
+    assert found["test_explicit"][0].explicit and found["test_explicit"][0].args == {"x": "7"}
+    assert found["test_draw"][0].text.endswith("Draw 1: 3")
+    assert len(found["test_tricky"]) == 1
+    event = {f["test"].split("::")[1]: f for f in report.event_data()["failures"]}
+    assert event["test_small"]["counterexample"] == found["test_small"][0].text
+
+
+@pytest.mark.req("R5.3")
+def test_tool_returns_counterexample(env: Env) -> None:
+    env.add(PROPERTY, "property/test_p.py")
+    result = env.call("run_tests", paths=["tests/generated/property/test_p.py::test_small"])
+    (failure,) = result.data["failures"]
+    assert failure["counterexamples"][0]["args"]["x"] == "10"
+
+
+@pytest.mark.req("R5.3")
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # 이전 버전의 표기
+        ("E   Falsifying example: test_x(\nE       n=0,\nE   )", [("test_x", {"n": "0"})]),
+        ("Falsifying example: test_x(n=0)", [("test_x", {"n": "0"})]),
+        ("E   Failing test case: test_x()", [("test_x", {})]),
+        (
+            "    | Falsifying explicit example: test_x(\n    |     n=[1, 2],  # 설명\n    | )",
+            [("test_x", {"n": "[1, 2]"})],
+        ),
+        ("Falsifying example: test_x(\n    o=<O object at 0x1>,\n)", [("test_x", {})]),
+        (
+            "Falsifying example: test_x(\n    self=<A object at 0x1>,\n    n=[1,\n     2],\n)",
+            [("test_x", {"n": "[1,\n     2]"})],
+        ),
+        ("Falsifying example: test_x(\n    n=0,", []),  # 잘린 출력
+        ("E   assert 'Falsifying example: test_x(' == 1", []),
+        ("assert 0", []),
+    ],
+)
+def test_parse_counterexamples(text: str, expected: list[tuple[str, dict[str, str]]]) -> None:
+    assert [(c.test, c.args) for c in parse_counterexamples(text)] == expected
+
+
+@pytest.mark.req("R5.3")
+def test_property_test_in_class(env: Env) -> None:
+    env.add(
+        "from hypothesis import given, strategies as st\n\nclass TestA:\n"
+        "    @given(x=st.integers())\n    def test_m(self, x):\n        assert x < 10\n"
+    )
+    (failure,) = env.runner.run(["tests/generated"]).failures
+    assert failure.counterexamples[0].args == {"x": "10"}
+
+
+def test_huge_counterexample_is_clipped(env: Env) -> None:
+    env.add(
+        "from hypothesis import given, strategies as st\n\n"
+        "@given(x=st.just('a' * 300_000))\ndef test_x(x): assert 0\n"
+    )
+    assert len(env.call("run_tests").model_dump_json()) < 10_000
+    assert len(env.events[-1].model_dump_json()) < 10_000
+
+
+def test_failures_without_hypothesis_have_no_counterexample(env: Env) -> None:
+    env.add("def test_x(): assert 0\n")
+    report = env.runner.run(["tests/generated"])
+    assert report.failures[0].counterexamples == []
+    assert "counterexample" not in report.event_data()["failures"][0]
+
+
+@pytest.mark.req("N3")
+def test_seed_makes_inputs_reproducible(env: Env) -> None:
+    env.add(
+        "from pathlib import Path\n"
+        "from hypothesis import given, strategies as st\n\n"
+        "@given(st.integers())\n"
+        "def test_x(n):\n"
+        "    with Path('seen.txt').open('a') as f: f.write(f'{n} ')\n"
+        "    assert n < 1000\n",
+        "property/test_seed.py",
+    )
+    seen = env.workspace / "seen.txt"
+
+    def inputs(seed: int) -> str:
+        seen.unlink(missing_ok=True)
+        runner = PytestRunner(env.sandbox, python=sys.executable, hypothesis_seed=seed)
+        assert runner.run(["tests/generated"]).count("failed") == 1
+        return seen.read_text()
+
+    first = inputs(1)
+    assert inputs(1) == first
+    assert inputs(2) != first
 
 
 # -- 실행 대상 ---------------------------------------------------------------
