@@ -537,6 +537,16 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 - **길이 제한**: 긴 입력이 토큰 예산을 쓰지 않게 반례 `text`는 2,000자, 인자 값과 트레이스백 한 줄은 500자에서 자른다.
 - **시드**: `SO_HYPOTHESIS_SEED`가 있으면 모든 실행에 `--hypothesis-seed`로 넘긴다(N3). Hypothesis는 이전 실패 사례를 워크스페이스의 `.hypothesis/`에 저장해 다시 시도하므로, 시드를 고정하면 실행 전에 이 폴더를 지운다. 남겨두면 같은 시드라도 앞선 실행에 따라 결과가 달라진다.
 
+**구현 메모 — 커버리지 (tasks 2.5, `agent/tools/coverage.py`)**
+- **측정**: 테스트 실행을 `coverage run --branch`로 감싸 실행마다 라인·브랜치를 잰다(R8.1). 설정은 `runs/{run_id}/reports/coveragerc`에 두고 대상 프로젝트의 커버리지 설정은 읽지 않는다. 한 번도 import되지 않은 파일도 0%로 센다(`source=.`). 소스의 `# pragma: no cover`는 무시한다. 대상 코드가 자기 커버리지를 높여 보이게 하지 않기 위해서다(`if TYPE_CHECKING:` 블록만 뺀다). 대상 루트에 `coverage.py`가 있어도 실제 coverage가 실행되도록 `python -P`로 부른다. 그 모듈을 import하는 테스트는 이름이 겹쳐 실패한다(한계).
+- **라인별 테스트 기록**: coverage의 `dynamic_context = test_function`은 쓰지 않는다. 이 방식은 이름이 `test`로 시작하는 첫 함수를 문맥으로 삼는데, 속성 테스트에서는 Hypothesis 내부의 `ConjectureRunner.test_function`이 잡혀 어느 테스트가 실행했는지 알 수 없다. 대신 시스템이 만든 실행 파일(`reports/run_pytest.py`)이 pytest 플러그인으로 테스트가 시작될 때마다 `Coverage.switch_context(테스트 ID)`를 부른다. 문맥이 테스트 ID(파라미터 제외) 그대로라 변환이 필요 없다.
+- **측정 코어**: 설정에서 `core = ctrace`로 고정한다. Python 3.14의 기본인 `sysmon`은 한 번 실행된 라인을 다시 알리지 않아, 문맥을 바꿔도 뒤의 테스트가 같은 라인을 실행한 사실이 빠진다.
+- **누적**: 전체를 실행하면(`run_tests`에 대상 지정 없음) 결과를 새로 쓰고, 일부만 실행하면 앞선 결과에 합친다. 일부만 돌렸다고 전체 커버리지가 떨어져 보이지 않게 하기 위해서다. 대신 그 사이 고치거나 지운 테스트의 흔적이 남을 수 있으므로, 최종 수치(REPORT)와 뮤테이션 대상은 전체 실행 뒤의 값을 쓴다. 실행이 타임아웃 등으로 끝나지 못하면 앞선 결과를 그대로 둔다.
+- **집계 대상**: `analyze_project`가 찾은 소스 파일만 센다(테스트·가상환경 제외). 전체 비율은 이 파일들로 다시 계산한다. 실행할 문장이나 분기가 하나도 없으면 1.0이다.
+- **함수 단위**: 함수 본문의 문장만 센다. `def` 줄은 import만 해도 실행되므로 넣지 않는다. 본문이 `def`와 같은 줄에 있으면 그 줄을 실행한 테스트가 있을 때만 실행된 것으로 본다. 함수 안에 정의된 함수는 바깥 함수에 넣는다(분석기와 같은 기준). 이름은 `qualified_name`이라 우선순위 점수(R2.2)에 그대로 넘길 수 있다. 프로퍼티의 getter·setter처럼 이름이 같은 함수는 합쳐서 센다.
+- **`tests_for(path, line)`**: 그 라인을 실행한 테스트 ID. 어느 테스트가 그 라인에 의존하는지 한정할 수 없으면 `None`이다. 함수 밖의 라인(import 시점에 실행), 테스트 파일을 읽는 중에 실행된 라인, 여러 테스트가 함께 쓰는 fixture(`function`보다 넓은 범위)가 실행한 라인이 여기에 든다. 뮤테이션(6.1)은 `None`이면 전체 테스트를 돌려야 한다. 한계: 테스트 함수 안에서 처음 import하면서 실행된 함수 본문은 그 테스트에만 기록된다.
+- **이벤트와 도구**: `run_tests`가 `test_run` 다음에 `coverage_update`를 발행한다. 측정에 실패해도 테스트 결과는 돌려주고 이유를 함께 적는다. `get_coverage(scope?)`는 마지막 측정값에서 전체 요약, 또는 모듈·파일·함수 하나의 미커버 라인과 분기를 보여준다(R8.2).
+
 ## 12. 뮤테이션 엔진 — R9
 
 `ast.NodeTransformer`로 한 번에 한 곳만 바꾼다.
@@ -550,7 +560,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | 반환 | `return x` → `return None` |
 | 조건 | `if c:` → `if not c:` |
 
-**절차**: 커버된 라인의 후보 위치 수집 → `SO_MAX_MUTANTS`만큼 샘플링 → 뮤턴트마다 백업, 적용, 관련 테스트(coverage 동적 컨텍스트로 해당 라인을 실행한 것으로 기록된 테스트) 실행(30초), `finally` 복원 → `killed`/`survived`/`timeout`(처치로 계산)/`error`(제외).
+**절차**: 커버된 라인의 후보 위치 수집 → `SO_MAX_MUTANTS`만큼 샘플링 → 뮤턴트마다 백업, 적용, 관련 테스트(`CoverageReport.tests_for`로 해당 라인을 실행한 것으로 기록된 테스트, §11) 실행(30초), `finally` 복원 → `killed`/`survived`/`timeout`(처치로 계산)/`error`(제외).
 **종류별 점수 (R9.3)**: 뮤턴트마다 어떤 종류의 테스트가 처치했는지 기록한다(실패한 테스트의 `kind`). 종류별 점수 = 해당 종류 테스트가 처치에 기여한 뮤턴트 / 전체.
 **한계**: 동치 뮤턴트는 생존해도 테스트 잘못이 아니다. 리포트에 명시한다.
 

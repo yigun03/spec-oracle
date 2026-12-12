@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from agent.events import AgentName, EventBus
 from agent.sandbox import RunResult, Sandbox
 from agent.state import TestOutcome
+from agent.tools.coverage import CoverageCollector, coverage_summary, emit_coverage
 from agent.tools.fs import GENERATED_DIR, PathError, TestKind, list_test_names, safe_path
 from agent.tools.registry import Tool, ToolInput, ToolRegistry, ToolResult
 
@@ -95,6 +96,7 @@ class TestReport(BaseModel):
     duration_sec: float = 0.0
     timed_out: bool = False
     error: str | None = None
+    coverage_error: str | None = None  # 커버리지를 갱신하지 못한 이유
 
     @property
     def ok(self) -> bool:
@@ -333,11 +335,13 @@ class PytestRunner:
         timeout: float = 120,
         python: str | Path | None = None,
         hypothesis_seed: int | None = None,
+        coverage: CoverageCollector | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.timeout = timeout
         self.python = str(python or sandbox.python)
         self.hypothesis_seed = hypothesis_seed
+        self.coverage = coverage
 
     @property
     def reports_dir(self) -> Path:
@@ -345,7 +349,10 @@ class PytestRunner:
         return self.sandbox.run_dir / REPORTS_DIR
 
     def run(self, targets: Sequence[str], timeout: float | None = None) -> TestReport:
-        """`targets`(워크스페이스 기준 경로나 node id)를 실행하고 결과를 돌려준다."""
+        """`targets`(워크스페이스 기준 경로나 node id)를 실행하고 결과를 돌려준다.
+
+        `coverage`가 있으면 커버리지도 잰다. 전체 실행이면 새로 쓰고, 일부면 앞선 결과에 합친다.
+        """
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         junit = self.reports_dir / "junit.xml"
         junit.unlink(missing_ok=True)
@@ -359,17 +366,18 @@ class PytestRunner:
             report.not_run = sorted(expected - set(report.outcomes))
             if not report.outcomes and not report.failures:
                 report.error = "실행된 테스트가 없다"
+        if self.coverage is not None and report.ok:
+            report.coverage_error = self.coverage.collect(full=list(targets) == [GENERATED_DIR])
         return report
 
     def command(self, targets: Sequence[str], junit: Path) -> list[str]:
         """pytest 실행 명령. 상위 폴더와 대상의 실행 옵션이 끼어들지 못하게 고정한다."""
         seed = self.hypothesis_seed
         seed_option = [] if seed is None else [f"--hypothesis-seed={seed}"]
+        # `-u`: 타임아웃으로 죽어도 어느 테스트를 돌리던 중인지 출력에 남긴다
+        pytest = [self.python, "-u", "-m", "pytest"]
         return [
-            self.python,
-            "-u",  # 타임아웃으로 죽어도 어느 테스트를 돌리던 중인지 출력에 남긴다
-            "-m",
-            "pytest",
+            *(self.coverage.command() if self.coverage is not None else pytest),
             f"--rootdir={self.sandbox.workspace}",
             f"--confcutdir={self.sandbox.workspace}",
             "-c",
@@ -409,7 +417,7 @@ class PytestRunner:
             )
         except (OSError, ET.ParseError) as exc:
             return TestReport(
-                error=f"결과 파일을 읽지 못했다: {exc}\n{self._crash(result)}",
+                error=f"결과 파일을 읽지 못했다: {type(exc).__name__}\n{self._crash(result)}",
                 duration_sec=result.duration_sec,
             )
         report.duration_sec = result.duration_sec
@@ -600,7 +608,15 @@ def register_runner_tools(
         report = await asyncio.to_thread(runner.run, targets)
         if report.ok:
             bus.emit("test_run", report.event_data())
-        return report_result(report)
+        result = report_result(report)
+        if runner.coverage is None or not report.ok:
+            return result
+        if report.coverage_error is not None or runner.coverage.latest is None:
+            note = f"커버리지 측정 실패: {report.coverage_error}"
+        else:
+            emit_coverage(bus, runner.coverage.latest)
+            note = coverage_summary(runner.coverage.latest)
+        return result.model_copy(update={"summary": f"{result.summary}. {note}"})
 
     registry.register(
         Tool(
