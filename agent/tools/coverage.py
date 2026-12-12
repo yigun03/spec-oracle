@@ -10,7 +10,6 @@ import ast
 import json
 import os
 from collections.abc import Iterable, Mapping
-from importlib.util import decode_source
 from pathlib import Path
 from typing import Any
 
@@ -183,13 +182,16 @@ def _file_coverage(
     tests = {line: sorted(names - {""}) for line, names in contexts.items() if names - {""}}
     covered, missing = set(raw["executed_lines"]), set(raw["missing_lines"])
     inside: set[int] = set()
+    unknown: set[int] = set()
     for function in module.functions:
         start = bodies.get(function.lineno, function.lineno)
         inside |= set(range(start, function.end_lineno + 1))
         if start == function.lineno and start in covered and start not in tests:
-            # 한 줄 함수: import할 때 `def`만 실행됐고 본문은 실행되지 않았다
+            # 한 줄 함수: import할 때 `def`만 실행된 것으로 본다. 테스트 파일을 읽는 중에
+            # 본문까지 실행됐는지는 구분할 수 없으므로 테스트도 한정하지 않는다
             covered.remove(start)
             missing.add(start)
+            unknown.add(start)
     return FileCoverage(
         covered=sorted(covered),
         missing=sorted(missing),
@@ -198,7 +200,8 @@ def _file_coverage(
         missing_branches=raw.get("missing_branches", []),
         tests=tests,
         shared=sorted(
-            line for line in covered if line not in inside or "" in contexts.get(line, set())
+            unknown
+            | {line for line in covered if line not in inside or "" in contexts.get(line, set())}
         ),
     )
 
@@ -227,16 +230,23 @@ def _function_coverage(
 
 
 def _body_starts(path: Path) -> dict[int, int]:
-    """`def` 라인 → 본문 첫 라인."""
+    """`def` 라인 → 본문 첫 라인. 본문이 시그니처와 같은 줄에 붙어 있으면 `def` 라인이다.
+
+    coverage가 그런 본문을 `def` 문장의 첫 라인으로 세기 때문이다.
+    """
     try:
-        tree = ast.parse(decode_source(path.read_bytes()))
+        data = path.read_bytes()
+        tree = ast.parse(data)
     except (OSError, SyntaxError, ValueError):
         return {}
-    return {
-        node.lineno: node.body[0].lineno
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    lines = data.splitlines()
+    starts: dict[int, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = node.body[0]
+            attached = lines[first.lineno - 1][: first.col_offset].strip()
+            starts[node.lineno] = node.lineno if attached else first.lineno
+    return starts
 
 
 def _ratio(part: int, whole: int) -> float:
@@ -309,19 +319,19 @@ class CoverageCollector:
                 "combine", "--append", f"--data-file={self._data}", str(self._new_data)
             )
             if not combined.ok:
-                return f"커버리지를 합치지 못했다: {_reason(combined)}"
+                return f"커버리지를 합치지 못했다: {self._reason(combined)}"
         else:
             os.replace(self._new_data, self._data)
         output = self._dir / "coverage.json"
         output.unlink(missing_ok=True)
         exported = self._coverage("json", f"--data-file={self._data}", "-o", str(output))
         if not exported.ok:
-            return f"커버리지를 읽지 못했다: {_reason(exported)}"
+            return f"커버리지를 읽지 못했다: {self._reason(exported)}"
         try:
             raw = json.loads(output.read_text(encoding="utf-8"))
             self.latest = parse_coverage(raw, self.analysis, self.sandbox.workspace)
         except (OSError, ValueError, KeyError) as exc:
-            return f"커버리지 결과를 해석하지 못했다: {type(exc).__name__}: {exc}"
+            return f"커버리지 결과를 해석하지 못했다: {type(exc).__name__}"
         return None
 
     def _coverage(self, command: str, *args: str) -> RunResult:
@@ -334,9 +344,9 @@ class CoverageCollector:
             REPORT_TIMEOUT_SEC,
         )
 
-
-def _reason(result: RunResult) -> str:
-    return result.error or (result.stderr or result.stdout).strip()[-300:]
+    def _reason(self, result: RunResult) -> str:
+        text = result.error or (result.stderr or result.stdout).strip()
+        return text.replace(f"{self.sandbox.run_dir}/", "")[-300:]
 
 
 # ---------------------------------------------------------------------------

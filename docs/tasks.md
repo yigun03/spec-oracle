@@ -33,7 +33,7 @@
 - [x] 2.5 [MVP] `tools/coverage.py`: `coverage json` 파싱, 함수 단위 커버리지, 테스트 ID 문맥으로 라인별 관련 테스트 기록 (R8.1, R8.2, §12)
 - [x] 2.6 [MVP] `tools/analyzer.py`: AST 분석, 우선순위 점수, 트리맵 데이터 (R2.1~R2.3)
 - [x] 2.7 [MVP] `tools/analyzer.py`: `public_view()` 본문 제거 뷰, `assert_no_implementation()` (최소 길이·연속 라인 기준) (R2.4, §2)
-- [ ] 2.8 [MVP] 위 도구들의 단위 테스트
+- [x] 2.8 [MVP] 위 도구들의 단위 테스트
 
 ## Phase 3. 단일 에이전트 루프 (기준선)
 - [x] 3.1 [MVP] `events.py`: 이벤트 모델(§13, `agent` 필드 포함), `EventBus`(JSONL + 구독자) (R12.1)
