@@ -13,8 +13,9 @@ import re
 import tokenize
 import warnings
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +35,13 @@ PYTEST_HOOK_RE = re.compile(r"(setup|teardown|pytest)(_\w+)?|(setUp|tearDown)Mod
 
 METADATA_RE = re.compile(r"#\s*so:(.*)")
 METADATA_KEYS = frozenset({"kind", "target", "spec_ref", "oracle"})
+
+MUTATING_METHODS = frozenset(
+    {
+        *("append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse"),
+        *("add", "discard", "update", "setdefault", "popitem", "__setitem__", "__delitem__"),
+    }
+)
 
 MAX_READ_LINES = 400
 MAX_READ_BYTES = 2_000_000
@@ -115,6 +123,8 @@ def parse_test_file(content: str, kind: str) -> list[GeneratedTest]:
     used: set[int] = set()
     seen: set[str] = set()
     for name, node, previous_end in _iter_tests(tree.body):
+        if any(_decorator_name(d).split(".")[-1] == "fixture" for d in node.decorator_list):
+            problems.append(f"{node.lineno}행: {name}은 fixture라서 테스트로 실행되지 않는다")
         if name in seen:
             problems.append(f"{node.lineno}행: 같은 이름의 테스트가 이미 있다({name})")
         seen.add(name)
@@ -265,6 +275,9 @@ def _class_problems(node: ast.ClassDef) -> Iterator[tuple[int, str]]:
     if _is_test_class(node):
         if node.bases or node.keywords:
             yield node.lineno, f"테스트 클래스({node.name})는 상속할 수 없다"
+        for child in node.body:
+            if isinstance(child, FunctionNode) and child.name in ("__init__", "__new__"):
+                yield child.lineno, f"{child.name}이 있는 클래스({node.name})는 수집되지 않는다"
         yield from _structure_problems(node.body)
         return
     for child in _scope_walk(node):
@@ -322,18 +335,24 @@ def fingerprint_tests(content: str) -> dict[str, str]:
     except InvalidTestFileError:
         return {}
     comments = _metadata_comments(content)
-    shared, bindings = _module_scope(tree.body)
+    module = _module_scope(tree.body)
+    merged = {
+        name: _unique([*nodes, *module.mutators.get(name, [])])
+        for name, nodes in module.bindings.items()
+    }
     contexts = dict(_class_contexts(tree.body))
     prints: dict[str, str] = {}
     for name, node, previous_end in _iter_tests(tree.body):
-        scope = bindings
+        scope = merged
         context, siblings = contexts.get(name.rpartition("::")[0], ([], {}))
         if siblings:
-            scope = {**bindings}
+            scope = {**merged}
             for sibling, method in siblings.items():
                 scope[sibling] = [*scope.get(sibling, []), method]
         meta = [comments[n] for n in comments if previous_end < n < node.lineno]
-        roots = [node, *context, *shared]
+        # `TestA.want = 2`처럼 클래스를 바꾸는 문장은 이름이 아니라 소속으로 찾는다
+        owner = module.mutators.get(name.split("::")[0], []) if "::" in name else []
+        roots = _unique([node, *context, *module.shared, *owner])
         parts = [*meta, *(ast.dump(root) for root in roots)]
         parts += [
             f"{used}={ast.dump(definition)}"
@@ -344,8 +363,16 @@ def fingerprint_tests(content: str) -> dict[str, str]:
     return prints
 
 
-def _module_scope(body: list[ast.stmt]) -> tuple[list[ast.stmt], dict[str, list[ast.stmt]]]:
-    """`(모든 테스트에 영향을 주는 문장, 이름 → 그 이름을 정하거나 바꿀 수 있는 문장)`."""
+@dataclass
+class _Scope:
+    """모듈 최상위 문장을 테스트에 미치는 영향에 따라 나눈 것."""
+
+    shared: list[ast.stmt]  # 모든 테스트에 영향을 주는 문장
+    bindings: dict[str, list[ast.stmt]]  # 이름 → 그 이름의 정의
+    mutators: dict[str, list[ast.stmt]]  # 이름 → 그 값을 바꿀 수 있는 문장
+
+
+def _module_scope(body: list[ast.stmt]) -> _Scope:
     shared: list[ast.stmt] = []
     bindings: dict[str, list[ast.stmt]] = {}
     imported: set[str] = set()
@@ -357,15 +384,64 @@ def _module_scope(body: list[ast.stmt]) -> tuple[list[ast.stmt], dict[str, list[
             shared.append(node)
         for name in names:
             bindings.setdefault(name, []).append(node)
-    # `_ = E.append(5)`처럼 실행되면서 다른 이름의 값을 바꿀 수 있는 문장은 그 이름에도 묶는다.
+    # `_ = E.append(5)`처럼 다른 이름의 값을 바꿀 수 있는 문장은 그 이름에도 묶는다.
     original = {name: list(nodes) for name, nodes in bindings.items()}
+    mutators: dict[str, list[ast.stmt]] = {}
     for node in body:
-        executed = _executed_parts(node)
-        if executed:
-            for name in _closure(executed, original) - imported:
-                if node not in bindings[name]:
-                    bindings[name].append(node)
-    return shared, bindings
+        mutated = _mutated_names(node, _local_names(node, frozenset()))
+        for name in _closure(_executed_parts(node), original) | mutated:
+            if name in original and name not in imported:
+                mutators.setdefault(name, []).append(node)
+    return _Scope(shared, bindings, mutators)
+
+
+def _mutated_names(node: ast.AST, local: frozenset[str]) -> set[str]:
+    """문장 안 어디서든(함수 본문 포함) 값을 바꿀 수 있는 모듈 이름.
+
+    다른 테스트가 실행되면서 공유 상수를 바꾸는 것(`global E`, `E.append(3)`)까지 잡는다.
+    함수의 인자와 지역 변수(`local`)는 모듈 이름이 아니므로 뺀다. fixture를 인자로 받아 쓰는 것은
+    그 fixture의 정의를 바꾸는 것이 아니다.
+    """
+    names: set[str] = set()
+    for child in ast.iter_child_nodes(node):
+        names |= _mutated_names(child, _local_names(child, local))
+    if isinstance(node, ast.Global):
+        names.update(node.names)
+    elif isinstance(node, (ast.Attribute, ast.Subscript)):
+        if not isinstance(node.ctx, ast.Load):
+            names |= _root_name(node)
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        if isinstance(node.value.func, ast.Attribute):  # 결과를 쓰지 않는 호출은 값을 바꾸려는 것
+            names |= _root_name(node.value.func)
+    elif isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in MUTATING_METHODS:
+            names |= _root_name(node.func)
+        elif isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
+            names |= _root_name(node.args[0]) if node.args else set()
+    return names - local
+
+
+def _local_names(node: ast.AST, outer: frozenset[str]) -> frozenset[str]:
+    """`node` 안에서 모듈 이름을 가리는 지역 이름."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return outer
+    arguments = node.args
+    names = {a.arg for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
+    names |= {a.arg for a in (arguments.vararg, arguments.kwarg) if a is not None}
+    declared: set[str] = set()
+    for child in _scope_walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+            names.add(child.id)
+        elif isinstance(child, ast.Global):
+            declared.update(child.names)
+    return frozenset((outer | names) - declared)
+
+
+def _root_name(node: ast.expr) -> set[str]:
+    """`E["a"].items.append` → `{"E"}`."""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return {node.id} if isinstance(node, ast.Name) else set()
 
 
 def _executed_parts(node: ast.stmt) -> list[ast.AST]:
@@ -384,9 +460,14 @@ def _executed_parts(node: ast.stmt) -> list[ast.AST]:
     return []
 
 
+def _decorator_name(node: ast.expr) -> str:
+    """`@pytest.fixture(name="x")` → `"pytest.fixture"`."""
+    return ast.unparse(node.func if isinstance(node, ast.Call) else node)
+
+
 def _is_known_decorator(node: ast.expr) -> bool:
     """pytest·Hypothesis 데코레이터처럼 다른 값을 바꾸지 않는 것."""
-    text = ast.unparse(node.func if isinstance(node, ast.Call) else node)
+    text = _decorator_name(node)
     return text.split(".")[-1] in {"given", "settings", "example", "fixture", "composite"} or (
         text.startswith("pytest.mark.")
     )
@@ -401,6 +482,11 @@ def _is_hook(node: ast.stmt, names: set[str]) -> bool:
         and any(keyword.arg in (None, "autouse") for keyword in decorator.keywords)
         for decorator in node.decorator_list
     )
+
+
+def _unique(nodes: Iterable[ast.AST]) -> list[Any]:
+    """순서를 지키며 같은 노드의 중복을 뺀다."""
+    return list({id(node): node for node in nodes}.values())
 
 
 def _class_contexts(

@@ -322,6 +322,8 @@ def test_all_problems_are_reported_at_once(env: Env) -> None:
         "from tests.generated.example.test_b import EXPECTED\n",
         "from .test_b import EXPECTED\n",
         "(test_w := print)\n",
+        "class TestA:\n    def __init__(self): pass\n",
+        "import pytest\n# so: kind=example target=a.b\n@pytest.fixture\ndef test_f(): pass\n",
     ],
 )
 def test_unregistered_tests_cannot_be_saved(env: Env, extra: str) -> None:
@@ -429,6 +431,11 @@ def test_changed_follows_fixtures_and_class_members() -> None:
         ("def reg(v):\n    E.append(v)\n    return print\n@reg(3)\ndef z(): ...\n", "3", "4"),
         ("class TestK:\n    want = 3\n", "3", "4"),
         ("def test_h():\n    return 3\n", "3", "4"),
+        ("def test_z():\n    global E\n    E = 3\n", "E = 3", "E = 4"),
+        ("def test_z():\n    E.append(3)\n", "3", "4"),
+        ("def test_z():\n    E[0]['a'] = 3\n", "3", "4"),
+        ("class Box:\n    E.append(3)\n", "3", "4"),
+        ("def z(a=E.append(3)): ...\n", "3", "4"),
     ],
 )
 def test_changed_sees_indirect_edits(before: str, old: str, new: str) -> None:
@@ -445,6 +452,64 @@ def test_changed_sees_sibling_methods() -> None:
         "    def test_u(self):\n        pass\n"
     )
     assert changed(content, content.replace("3", "4")) == {"TestA::test_h", "TestA::test_t"}
+
+
+SHARED = """\
+import pytest
+
+LIMIT = Box(3)
+
+
+@pytest.fixture
+def cart():
+    return Cart()
+
+
+def test_a(cart):
+    assert cart.total() == LIMIT.value()
+
+
+def test_b(cart):
+    cart.add(2)
+    rows = []
+    rows.append(1)
+    assert cart.total() == 2
+"""
+
+
+@pytest.mark.req("R7.7")
+@pytest.mark.parametrize(
+    "new",
+    [
+        SHARED.replace("cart.add(2)", "cart.add(3)"),
+        SHARED.replace("== 2", "== LIMIT.value()"),
+        SHARED + "\n\ndef test_c(cart):\n    cart.items = []\n    cart.add(LIMIT.value())\n",
+        SHARED + "\n\ndef test_c():\n    LIMIT = []\n    LIMIT.append(3)\n",
+    ],
+)
+def test_sharing_a_fixture_or_constant_is_not_a_change(new: str) -> None:
+    assert changed(SHARED, new) <= {"test_b", "test_c"}
+    assert changed(SHARED, SHARED.replace("return Cart()", "return Cart(1)")) == {
+        "test_a",
+        "test_b",
+    }
+
+
+@pytest.mark.req("R4.4")
+@pytest.mark.parametrize(
+    "decorator",
+    ["@pytest.mark.usefixtures('db')", "@pytest.mark.parametrize('fixture_name', ['a'])"],
+)
+def test_decorators_mentioning_fixture_are_allowed(env: Env, decorator: str) -> None:
+    content = f"import pytest\n\n\n{META}{decorator}\ndef test_x(fixture_name=1):\n    pass\n"
+    assert env.write(content).ok
+
+
+@pytest.mark.req("R7.5")
+@pytest.mark.parametrize("line", ["TestA.want = 2\n", "_ = setattr(TestA, 'want', 2)\n"])
+def test_changed_sees_class_patching(line: str) -> None:
+    content = "class TestA:\n    want = 1\n\n    def test_t(self):\n        assert self.want\n"
+    assert changed(content, content + line) == {"TestA::test_t"}
 
 
 def test_adding_a_strategy_does_not_mark_other_tests() -> None:

@@ -14,6 +14,7 @@ from agent.sandbox import Sandbox
 from agent.state import RunState
 from agent.tools.analyzer import analyze_project
 from agent.tools.coverage import (
+    MAX_LISTED_FUNCTIONS,
     CoverageCollector,
     line_ranges,
     parse_coverage,
@@ -190,11 +191,15 @@ def test_uncalled_code_is_never_counted_as_covered(env: Env) -> None:
         "    @v.setter\n    def v(self, x):\n        self._v = x\n\n\n"
         "def one(x): return x * 2\n\n\n"
         "def used(x): return x\n\n\n"
+        "def wrapped(\n    a,\n    b=1,\n): return a\n\n\n"
         "def hidden():  # pragma: no cover\n    return 1\n"
     )
     env.collector.analysis = analyze_project(env.workspace)
     env.add("from pkg.tricky import C, used\n\ndef test_x():\n    C().v = used(1)\n")
-    functions = env.run().functions
+    report = env.run()
+    functions = report.functions
+    assert functions["pkg.tricky.wrapped"].line == 0.0
+    assert report.tests_for("pkg/tricky.py", 13) is None  # 한 줄 함수는 호출 여부를 알 수 없다
     assert functions["pkg.tricky.C.v"].missing == [4, 5, 6]  # getter가 setter에 가려지지 않는다
     assert functions["pkg.tricky.C.v"].line == 0.25
     assert functions["pkg.tricky.one"].line == 0.0
@@ -314,6 +319,39 @@ def test_measurement_failure_still_returns_test_results(
     result = env.call("run_tests")
     assert result.ok and "커버리지 측정 실패: 이유" in result.summary
     assert [e.type for e in env.events] == ["test_run"]
+
+
+@pytest.mark.req("R8.1")
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [("missing", "만들어지지 않았다"), ("combine", "합치지 못했다"), ("json", "읽지 못했다")],
+)
+def test_collect_failures_keep_last_report(env: Env, broken: str, reason: str) -> None:
+    env.add(HIGH)
+    before = env.run()
+    reports = env.sandbox.run_dir / "reports"
+    new = reports / "coverage.new.db"
+    if broken == "combine":
+        (reports / "coverage.db").write_text("깨진 데이터")
+    if broken != "missing":
+        new.write_text("깨진 데이터")
+    error = env.collector.collect(full=broken != "combine")
+    assert error is not None and reason in error
+    assert str(env.sandbox.run_dir) not in error
+    assert env.collector.latest == before
+
+
+def test_long_function_list_is_cut(env: Env) -> None:
+    count = MAX_LISTED_FUNCTIONS + 5
+    (env.workspace / "pkg/many.py").write_text(
+        "\n".join(f"def f{i}():\n    return {i}" for i in range(count))
+    )
+    env.collector.analysis = analyze_project(env.workspace)
+    env.add(HIGH)
+    env.run()
+    data = env.call("get_coverage").data
+    assert len(data["incomplete_functions"]) == MAX_LISTED_FUNCTIONS
+    assert data["omitted_functions"] == count + 4 - MAX_LISTED_FUNCTIONS
 
 
 @pytest.mark.req("R3.1")
