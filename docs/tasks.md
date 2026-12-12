@@ -27,7 +27,7 @@
 
 ## Phase 2. 샌드박스와 기본 도구 (LLM 없이)
 - [x] 2.1 [MVP] `sandbox.py`: 워크스페이스 복사(`BUGS.md`, `.env`, `.git/`, `runs/` 등 제외, §15), venv, 의존성 + pytest/hypothesis/coverage 설치, `run(cmd, timeout)`, 원본 해시 기록 (R1, R13.1, R13.2)
-- [ ] 2.2 [MVP] `tools/fs.py`: `safe_path`(`tests/generated/conftest.py`, `xfail.json` 쓰기 거부 포함), `read_file`, `write_test_file`(종류별 디렉토리, 문법 검사, `# so:` 메타데이터 파싱) (R4.4, R4.5, R13.3)
+- [x] 2.2 [MVP] `tools/fs.py`: `safe_path`(`tests/generated/conftest.py`, `xfail.json` 쓰기 거부 포함), `read_file`, `write_test_file`(종류별 디렉토리, 문법 검사, `# so:` 메타데이터 파싱) (R4.4, R4.5, R13.3)
 - [ ] 2.3 [MVP] `tools/runner.py`: pytest `--junitxml` 실행·파싱, xfail 집계 (R7.1)
 - [ ] 2.4 [MVP] `tools/runner.py`: Hypothesis `Falsifying example` 반례 파싱, 시드 옵션 (R5.3, N3)
 - [ ] 2.5 [MVP] `tools/coverage.py`: `coverage json` 파싱, 함수 단위 커버리지, `dynamic_context = test_function`으로 라인별 관련 테스트 기록 (R8.1, R8.2, §12)
