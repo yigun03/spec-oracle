@@ -402,7 +402,7 @@ def test_apply_discount_within_bounds(price, rate):
     assert 0 <= result <= price
 ```
 - 입력 전략은 스펙의 `preconditions`를 따른다(R5.2).
-- 실패 시 Hypothesis 출력의 `Falsifying example:` 블록을 `runner`가 파싱해 최소 반례로 저장한다(R5.3).
+- 실패 시 Hypothesis 출력의 반례 블록을 `runner`가 파싱해 최소 반례로 저장한다(R5.3). 블록의 제목은 버전마다 다르다(`Falsifying example:` → 최근 버전은 `Failing test case:`). 샌드박스에는 최신 버전이 설치되므로 두 표기를 모두 읽는다.
 - 시도한 입력 수는 `--hypothesis-show-statistics` 출력에서 가능한 만큼 파싱한다. 파싱이 불안정하면 `max_examples`를 상한값으로 표시한다(R5.4).
 - 재현용 시드: `SO_HYPOTHESIS_SEED`가 있으면 `--hypothesis-seed`로 넘긴다(N3).
 
@@ -530,6 +530,12 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 - **미등록 테스트**: 실행됐지만 파일의 테스트 목록(`list_test_names`)에 없는 ID는 `unregistered`로 알린다(2.2의 정적 검사를 피한 경우).
 - **실행 자체의 실패**: 타임아웃, 비정상 종료, 설정 오류, 실행할 테스트 없음은 `ok=False`이고 `test_run`을 발행하지 않는다(테스트 상태를 바꾸지 않는다). 타임아웃이면 마지막으로 시작한 테스트를 알려준다.
 - **도구 `run_tests`**: `paths`(파일·폴더·node id)와 `kind` 중 하나만 받고, 둘 다 없으면 전부 실행한다. 대상은 `tests/generated/` 안으로 제한한다. 이벤트 루프를 막지 않도록 별도 스레드에서 실행한다. 실패는 한 번에 10건까지 자세히 돌려준다. 출력의 런 디렉토리 절대 경로는 지운다. 대상의 기존 테스트로 재는 baseline(R1.4)은 3.7에서 다룬다.
+
+**구현 메모 — Hypothesis 반례 (tasks 2.4, `agent/tools/runner.py`)**
+- **`parse_counterexamples(text)`**: 실패 출력에서 반례 블록을 모두 찾아 `Counterexample(test, text, args, explicit)`로 만든다. `text`는 호출 형태 그대로(`test_x(\n    price=0,\n)`), `args`는 인자 이름 → 값의 소스 텍스트다. 값이 파이썬 식이 아닌 인자(`self=<TestA object at 0x...>` 등)는 `args`에서만 빠진다. `data.draw()`로 뽑은 값(`Draw 1: ...`)은 `text`에 이어 붙인다.
+- **여러 반례**: Hypothesis가 서로 다른 실패를 여러 개 찾으면 예외 묶음으로 나온다. 모두 `TestFailure.counterexamples`에 담고, `test_run` 이벤트의 `counterexample`에는 첫 번째 것의 `text`를 넣는다. 예외 묶음의 이름은 원인을 알려주지 않으므로 `error_type`은 그대로 두고 자세한 내용은 트레이스백에서 본다.
+- **길이 제한**: 긴 입력이 토큰 예산을 쓰지 않게 반례 `text`는 2,000자, 인자 값과 트레이스백 한 줄은 500자에서 자른다.
+- **시드**: `SO_HYPOTHESIS_SEED`가 있으면 모든 실행에 `--hypothesis-seed`로 넘긴다(N3). Hypothesis는 이전 실패 사례를 워크스페이스의 `.hypothesis/`에 저장해 다시 시도하므로, 시드를 고정하면 실행 전에 이 폴더를 지운다. 남겨두면 같은 시드라도 앞선 실행에 따라 결과가 달라진다.
 
 ## 12. 뮤테이션 엔진 — R9
 

@@ -1,4 +1,4 @@
-"""pytest 실행과 결과 파싱 (tasks 2.3, R7.1). design §9, §11.
+"""pytest 실행과 결과 파싱, Hypothesis 반례 추출 (tasks 2.3, 2.4, R5.3, R7.1). design §9, §11.
 
 생성 테스트를 샌드박스에서 실행하고 JUnit XML을 읽어 테스트별 결과로 바꾼다.
 대상 프로젝트나 상위 폴더의 설정에 결과가 흔들리지 않도록 pytest 설정을 고정한다.
@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import configparser
 import re
 import shlex
+import shutil
 import tomllib
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -28,6 +30,7 @@ from agent.tools.registry import Tool, ToolInput, ToolRegistry, ToolResult
 REPORTS_DIR = "reports"
 TRACEBACK_LINES = 15  # design §7
 MAX_MESSAGE_CHARS = 500
+MAX_COUNTEREXAMPLE_CHARS = 2000
 MAX_REPORTED_FAILURES = 10
 FINISHED_EXIT_CODES = (0, 1, 5)  # 5: 통과·실패한 테스트가 없다 (모두 건너뛴 경우 포함)
 # 대상의 설정에서 옮겨 오는 항목. 나머지는 결과를 왜곡하거나 실행을 막을 수 있어 버린다.
@@ -46,7 +49,23 @@ STRICT_XPASS = "[XPASS(strict)]"
 XPASS_PREFIX = "XPASS "
 FIXTURE_ERROR_RE = re.compile(r'failed on (?:setup|teardown) with "(.*)"', re.DOTALL)
 STARTED_LINE_RE = re.compile(r"^(\S+\.py::.+?)\s*$")
+# 제목은 Hypothesis 버전마다 다르다. 앞부분은 pytest(`E   `)나 예외 묶음(`    | `)이 붙인 것이다.
+COUNTEREXAMPLE_RE = re.compile(
+    r"^(?P<prefix>[E|\s]*)"
+    r"(?:Falsifying|Failing) (?P<explicit>explicit )?(?:test case|example): "
+    r"(?P<call>(?P<name>[\w.]+)\(.*)$"
+)
+ARGUMENT_RE = re.compile(r"    [A-Za-z_]\w*=")
 ERROR_TYPE_RE = re.compile(r"([A-Za-z_][\w.]*)(?::|\n|$)")
+
+
+class Counterexample(BaseModel):
+    """Hypothesis가 찾은 최소 반례 (R5.3)."""
+
+    test: str  # 테스트 함수 이름
+    text: str  # "test_x(\n    price=0,\n)"
+    args: dict[str, str] = {}  # 인자 이름 → 값의 소스 텍스트. 파이썬 식이 아닌 값은 빠진다
+    explicit: bool = False  # `@example`로 직접 준 입력인지
 
 
 class TestFailure(BaseModel):
@@ -61,6 +80,7 @@ class TestFailure(BaseModel):
     error_type: str
     message: str
     traceback: str  # 마지막 몇 줄
+    counterexamples: list[Counterexample] = []
 
 
 class TestReport(BaseModel):
@@ -91,11 +111,16 @@ class TestReport(BaseModel):
             "passed": self.count("passed"),
             "failed": self.count("failed", "error"),
             "xfailed": self.count("xfailed"),
-            "failures": [
-                {"test": f.test, "kind": f.kind, "message": f.message} for f in self.failures
-            ],
+            "failures": [_failure_event(failure) for failure in self.failures],
             "outcomes": dict(self.outcomes),
         }
+
+
+def _failure_event(failure: TestFailure) -> dict[str, Any]:
+    data = {"test": failure.test, "kind": failure.kind, "message": failure.message}
+    if failure.counterexamples:
+        data["counterexample"] = failure.counterexamples[0].text
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -195,8 +220,74 @@ def _failure(
         outcome=outcome,
         error_type=_error_type(message),
         message=_clip(message),
-        traceback="\n".join(text.splitlines()[-TRACEBACK_LINES:]),
+        traceback="\n".join(_clip(line) for line in text.splitlines()[-TRACEBACK_LINES:]),
+        counterexamples=parse_counterexamples(text),
     )
+
+
+def parse_counterexamples(text: str) -> list[Counterexample]:
+    """실패 출력에서 Hypothesis 반례 블록을 모두 찾는다 (R5.3)."""
+    lines = text.splitlines()
+    found: list[Counterexample] = []
+    index = 0
+    while index < len(lines):
+        match = COUNTEREXAMPLE_RE.match(lines[index])
+        index += 1
+        if match is None:
+            continue
+        # 같은 블록의 줄에는 같은 길이의 앞부분이 붙는다
+        width = len(match["prefix"])
+        block = [match["call"]]
+        if not match["call"].rstrip().endswith(")"):
+            closing = next(
+                (i for i in range(index, len(lines)) if lines[i][width:].rstrip() == ")"), None
+            )
+            if closing is None:  # 잘린 출력
+                continue
+            block += [line[width:] for line in lines[index : closing + 1]]
+            index = closing + 1
+        args = _call_arguments(block)
+        while index < len(lines) and lines[index][width:].startswith("Draw "):
+            block.append(lines[index][width:])
+            index += 1
+        found.append(
+            Counterexample(
+                test=match["name"],
+                text=_clip("\n".join(block), MAX_COUNTEREXAMPLE_CHARS),
+                args=args,
+                explicit=match["explicit"] is not None,
+            )
+        )
+    return found
+
+
+def _call_arguments(block: list[str]) -> dict[str, str]:
+    """반례 블록의 인자. `self=<... object at 0x1>`처럼 식이 아닌 값은 그 인자만 뺀다."""
+    if len(block) == 1:
+        return _parse_call(block[0])
+    chunks: list[list[str]] = []
+    for line in block[1:-1]:
+        if ARGUMENT_RE.match(line) or not chunks:
+            chunks.append([])
+        chunks[-1].append(line)
+    args: dict[str, str] = {}
+    for chunk in chunks:
+        args |= _parse_call("\n".join(["f(", *chunk, ")"]))
+    return args
+
+
+def _parse_call(call: str) -> dict[str, str]:
+    try:
+        node = ast.parse(call, mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {}
+    if not isinstance(node, ast.Call):
+        return {}
+    return {
+        keyword.arg: _clip(ast.get_source_segment(call, keyword.value) or "")
+        for keyword in node.keywords
+        if keyword.arg is not None
+    }
 
 
 def _strip_workspace(text: str, workspace: Path) -> str:
@@ -218,8 +309,8 @@ def _error_type(message: str) -> str:
     return match.group(1) if match else "Error"
 
 
-def _clip(text: str) -> str:
-    return text if len(text) <= MAX_MESSAGE_CHARS else f"{text[:MAX_MESSAGE_CHARS]}…"
+def _clip(text: str, limit: int = MAX_MESSAGE_CHARS) -> str:
+    return text if len(text) <= limit else f"{text[:limit]}…"
 
 
 def _kind_of(test: str) -> str:
@@ -237,11 +328,16 @@ class PytestRunner:
     """샌드박스에서 생성 테스트를 실행한다."""
 
     def __init__(
-        self, sandbox: Sandbox, timeout: float = 120, python: str | Path | None = None
+        self,
+        sandbox: Sandbox,
+        timeout: float = 120,
+        python: str | Path | None = None,
+        hypothesis_seed: int | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.timeout = timeout
         self.python = str(python or sandbox.python)
+        self.hypothesis_seed = hypothesis_seed
 
     @property
     def reports_dir(self) -> Path:
@@ -253,6 +349,9 @@ class PytestRunner:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         junit = self.reports_dir / "junit.xml"
         junit.unlink(missing_ok=True)
+        if self.hypothesis_seed is not None:
+            # 앞선 실행이 남긴 실패 사례가 있으면 같은 시드라도 결과가 달라진다 (N3)
+            shutil.rmtree(self.sandbox.workspace / ".hypothesis", ignore_errors=True)
         result = self.sandbox.run(self.command(targets, junit), timeout or self.timeout)
         report = self._report(result, junit)
         if report.ok:
@@ -264,6 +363,8 @@ class PytestRunner:
 
     def command(self, targets: Sequence[str], junit: Path) -> list[str]:
         """pytest 실행 명령. 상위 폴더와 대상의 실행 옵션이 끼어들지 못하게 고정한다."""
+        seed = self.hypothesis_seed
+        seed_option = [] if seed is None else [f"--hypothesis-seed={seed}"]
         return [
             self.python,
             "-u",  # 타임아웃으로 죽어도 어느 테스트를 돌리던 중인지 출력에 남긴다
@@ -282,6 +383,7 @@ class PytestRunner:
             "--tb=short",
             "--color=no",
             f"--junitxml={junit}",
+            *seed_option,
             *targets,
         ]
 
@@ -459,7 +561,9 @@ def report_result(report: TestReport) -> ToolResult:
     parts = [f"{label} {counts[key]}" for key, label in labels.items() if counts[key]]
     data: dict[str, Any] = {
         "counts": dict(counts),
-        "failures": [f.model_dump(exclude={"kind"}) for f in report.failures],
+        "failures": [
+            f.model_dump(exclude={"kind"}, exclude_defaults=True) for f in report.failures
+        ],
     }
     omitted = len(report.failures) - MAX_REPORTED_FAILURES
     if omitted > 0:
@@ -501,7 +605,7 @@ def register_runner_tools(
     registry.register(
         Tool(
             "run_tests",
-            "생성한 테스트를 실행하고 통과·실패 수와 실패 내용을 돌려준다.",
+            "생성한 테스트를 실행하고 통과·실패 수, 실패 내용, 속성 테스트의 최소 반례를 돌려준다.",
             RunTestsInput,
             run_tests,
         ),
