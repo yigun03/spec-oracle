@@ -759,6 +759,12 @@ SO_LEAK_MIN_LINE_CHARS=20
 SO_MIN_QUOTE_CHARS=8
 ```
 
+**구현 메모 — CLI (tasks 3.8, `agent/cli.py`)**
+- `python -m agent.cli <대상 경로> [--mode single|split] [--runs-dir runs]`. `--mode`가 없으면 `SO_MODE`를 쓴다. 나머지 설정은 `.env`로만 바꾼다.
+- 시작 전에 설정(API 키, 모델 이름, 모드, 대상 경로)을 확인해 문제가 있으면 아무것도 만들지 않고 끝낸다. 대상의 코드와 문서가 Gemini 무료 등급으로 전송된다는 점을 먼저 알린다(§16.1-4).
+- 진행 상황은 이벤트를 구독해 한 줄씩 출력한다. 상태를 따로 갖지 않는다.
+- 종료 코드: 0 정상 종료(예산·한도·사용자 중지 포함), 1 런 실패(`setup_failed`, `llm_error`, `error`), 2 시작하지 못함.
+
 ### 16.1 무료 운영 전략 (N7)
 
 비용 0으로 끝까지 가기 위한 규칙이다.
