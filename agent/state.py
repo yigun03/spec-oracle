@@ -126,6 +126,8 @@ class RunState:
         self.invalidated_specs: dict[str, str] = {}  # spec_ref → 이유
         self.verdicts: list[VerdictRecord] = []
         self.bugs: list[dict[str, Any]] = []
+        self.reported_tests: set[str] = set()  # 버그로 보고한 뒤 내용이 바뀌지 않은 테스트
+        self.tests_unmeasured = False  # 테스트를 쓴 뒤 아직 전체 실행으로 재지 않았는지
         self.finished_reason: str | None = None
 
         self._best_line: float | None = None
@@ -185,6 +187,8 @@ class RunState:
             self.baseline_line = data.get("total_line")
             self.baseline_branch = data.get("total_branch")
             return
+        if data.get("complete", True):
+            self.tests_unmeasured = False
         self.line_coverage = data.get("total_line", self.line_coverage)
         self.branch_coverage = data.get("total_branch", self.branch_coverage)
         self.function_coverage = dict(data.get("functions", self.function_coverage))
@@ -204,10 +208,13 @@ class RunState:
     def _on_test_written(self, event: Event, data: dict[str, Any]) -> None:
         file = data["file"]
         kind = data.get("kind", "example")
+        self.tests_unmeasured = True
         written: set[str] = set()
         for spec in data.get("tests", []):
             test_id = f"{file}::{spec['name']}"
             written.add(test_id)
+            if spec.get("changed", True):
+                self.reported_tests.discard(test_id)
             record = self.tests.get(test_id)
             if record is None:
                 self.tests[test_id] = TestRecord(
@@ -231,6 +238,7 @@ class RunState:
         # 실패 중인 스펙 연결 테스트를 지워 잠금을 피하는 것은 4.8 write_test_file이 막는다.
         for test_id in [t for t, r in self.tests.items() if r.file == file and t not in written]:
             del self.tests[test_id]
+            self.reported_tests.discard(test_id)
 
     def _on_test_run(self, event: Event, data: dict[str, Any]) -> None:
         outcomes: dict[str, TestOutcome] | None = data.get("outcomes")
@@ -275,6 +283,11 @@ class RunState:
             record.xfail_reason = None
 
     def _on_bug_reported(self, event: Event, data: dict[str, Any]) -> None:
+        self.reported_tests.update(data.get("tests", []))
+        for index, bug in enumerate(self.bugs):
+            if bug.get("id") is not None and bug.get("id") == data.get("id"):
+                self.bugs[index] = dict(data)  # 같은 버그의 보완은 새 진전이 아니다
+                return
         self.bugs.append(dict(data))
         self._progress_mark = self.test_loop_iterations
 
@@ -303,6 +316,15 @@ class RunState:
             for test_id, record in self.tests.items()
             if record.spec_linked and record.failing and record.xfail_reason is None
         }
+
+    @property
+    def unhandled_failures(self) -> list[str]:
+        """실패했는데 고치지도, 버그로 보고하지도, xfail 처리하지도 않은 테스트 (R14.1)."""
+        return sorted(
+            test_id
+            for test_id, record in self.tests.items()
+            if record.failing and record.xfail_reason is None and test_id not in self.reported_tests
+        )
 
     @property
     def inconclusive(self) -> list[VerdictRecord]:
@@ -373,7 +395,7 @@ class RunState:
                 return "max_iterations"
         if agent in TEST_LOOP_AGENTS and self.phase == "TEST_LOOP":
             if self.line_coverage is not None and (
-                self.line_coverage >= limits.target_line_coverage
+                self.line_coverage >= limits.target_line_coverage and not self.unhandled_failures
             ):
                 return "coverage_target"
             if self.test_loop_iterations - self._progress_mark >= limits.no_progress_limit:

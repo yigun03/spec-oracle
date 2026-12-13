@@ -247,7 +247,7 @@ def test_stale_partial_coverage_does_not_reach_target(env: Env) -> None:
     lines = [c["total_line"] for c in env.of("coverage_update") if not c.get("baseline")]
     assert lines[1] == 1.0  # 부풀려진 누적값
     assert report.reason == "agent_finished" and report.line_coverage == lines[2] < 0.8
-    assert "전체를 다시 실행하니" in env.llm.requests[-1].messages[-1].text
+    assert "전체를 다시 실행했다" in env.llm.requests[-1].messages[-1].text
 
 
 @pytest.mark.req("R14.2")
@@ -262,6 +262,98 @@ def test_failed_confirmation_is_noted(env: Env, monkeypatch: pytest.MonkeyPatch)
     report = asyncio.run(orchestrator.run())
     assert report.reason == "coverage_target"
     assert any("확인하지 못했다: 시간 초과" in note for note in report.notes)
+
+
+BOUNDARY = (
+    TEST
+    + """
+
+# so: kind=example target=shop.fee
+def test_boundary():
+    assert fee(50000) == 0
+
+
+# so: kind=example target=shop.fee
+def test_high():
+    assert fee(60000) == 0
+"""
+)
+BOUNDARY_ID = "tests/generated/example/test_fee.py::test_boundary"
+
+
+def report(*tests: str) -> tuple[str, dict[str, Any]]:
+    return (
+        "report_bug",
+        {
+            "location": "shop.fee",
+            "expected": "0",
+            "actual": "3000",
+            "evidence": ["5만 원 이상이면 무료"],
+            "repro": "fee(50000)",
+            "tests": list(tests),
+        },
+    )
+
+
+@pytest.mark.req("R14.1")
+@pytest.mark.req("R10.1")
+def test_target_waits_until_failure_is_reported(env: Env) -> None:
+    """첫 실행에서 목표를 넘어도, 그 실행의 실패를 보고할 차례가 있다."""
+    write = (WRITE[0], {**WRITE[1], "content": BOUNDARY})
+    result = env.run(
+        reply("쓰고 돌린다", write, RUN),
+        reply("위치만 적는다", report()),
+        reply("테스트도 적는다", report(BOUNDARY_ID)),
+    )
+    assert result.reason == "coverage_target" and len(env.llm.requests) == 3
+    (bug,) = result.bugs
+    assert bug["tests"] == [BOUNDARY_ID]
+    output = env.llm.requests[2].messages[-1].tool_outputs[0].content
+    assert output["data"]["unhandled_failures"] == [BOUNDARY_ID]
+
+
+@pytest.mark.req("R14.1")
+def test_target_is_reached_after_fixing_the_test(env: Env) -> None:
+    wrong = BOUNDARY.replace("fee(50000) == 0", "fee(50000) == 1")
+    right = BOUNDARY.replace("fee(50000) == 0", "fee(50000) == 3000")
+    result = env.run(
+        reply("쓴다", (WRITE[0], {**WRITE[1], "content": wrong}), RUN),
+        reply("고치기만 한다", (WRITE[0], {**WRITE[1], "content": right})),
+        reply("다시 돌린다", RUN),
+    )
+    assert result.reason == "coverage_target" and len(env.llm.requests) == 3
+
+
+@pytest.mark.req("R14.1")
+@pytest.mark.req("R14.2")
+def test_renamed_failure_is_rerun_before_stopping(env: Env) -> None:
+    """실패한 테스트의 이름을 바꿔 쓰고 실행하지 않아도, 끝내기 전에 돌려 본다."""
+    renamed = BOUNDARY.replace("test_boundary", "test_edge")
+    result = env.run(
+        reply("쓴다", (WRITE[0], {**WRITE[1], "content": BOUNDARY}), RUN),
+        reply("이름만 바꾼다", (WRITE[0], {**WRITE[1], "content": renamed})),
+        reply("보고한다", report(BOUNDARY_ID.replace("test_boundary", "test_edge"))),
+    )
+    assert result.reason == "coverage_target" and len(result.bugs) == 1
+    assert "test_edge" in env.llm.requests[2].messages[-1].text
+
+
+@pytest.mark.req("R14.1")
+def test_deleting_failure_is_measured_again(env: Env) -> None:
+    result = env.run(
+        reply("쓴다", (WRITE[0], {**WRITE[1], "content": BOUNDARY}), RUN),
+        reply("실패한 것을 지운다", WRITE),
+        FINISH,
+    )
+    assert (result.reason, result.line_coverage) == ("agent_finished", 0.75)
+
+
+@pytest.mark.req("R14.1")
+def test_ignored_failure_still_ends_by_no_progress(env: Env) -> None:
+    write = (WRITE[0], {**WRITE[1], "content": BOUNDARY})
+    look = reply("본다", ("get_coverage", {}))
+    result = env.run(reply("쓴다", write, RUN), *[look] * 9, no_progress_limit=3)
+    assert result.reason == "no_progress" and len(env.llm.requests) == 4
 
 
 @pytest.mark.req("R1.4")

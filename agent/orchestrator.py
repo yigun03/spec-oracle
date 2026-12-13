@@ -19,7 +19,7 @@ from agent.config import Settings
 from agent.docs_index import DocsIndex
 from agent.events import Event, EventBus, Phase
 from agent.llm import LOG_FILE, DailyRequestCounter, LLMClient, LoggedLLM
-from agent.loop import AgentLoop, AgentOutcome
+from agent.loop import AgentLoop, AgentOutcome, state_digest
 from agent.roles import single_role
 from agent.sandbox import Sandbox, new_run_id
 from agent.state import RunLimits, RunState, StopReason
@@ -201,15 +201,16 @@ class Orchestrator:
         return outcome.stop_reason or "agent_finished"
 
     async def _confirm_target(self) -> str:
-        """부분 실행을 합친 값으로 목표에 닿았으면 전체를 다시 실행해 확인한다."""
+        """전체 실행으로 잰 최신 값이 아니면 전체를 다시 실행해 확인한다."""
         collector = self._runner.coverage if self._runner is not None else None
-        if collector is None or collector.latest is None or collector.latest.complete:
+        if collector is None or collector.latest is None:
+            return ""
+        if collector.latest.complete and not self.state.tests_unmeasured:
             return ""
         problem = await self._run_all()
         if problem is not None:
             self._notes.append(f"목표 달성을 전체 실행으로 확인하지 못했다: {problem}")
-        line = self.state.line_coverage or 0.0
-        return f"작성한 테스트 전체를 다시 실행하니 라인 커버리지가 {line:.0%}다. 이어서 작업하라."
+        return f"작성한 테스트 전체를 다시 실행했다. 이어서 작업하라.\n{state_digest(self.state)}"
 
     # -- 마무리 ----------------------------------------------------------------
 

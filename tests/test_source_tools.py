@@ -116,7 +116,7 @@ def test_bug_is_recorded_once_with_location(env: Env) -> None:
     seen: list[Any] = []
     env.bus.subscribe(seen.append)
     assert env.call("report_bug", **BUG).data == {"id": "SO-BUG-001"}
-    assert seen[0].data == {"id": "SO-BUG-001", "path": "shop.py", **BUG}
+    assert seen[0].data == {"id": "SO-BUG-001", "path": "shop.py", "tests": [], **BUG}
     again = env.call("report_bug", **BUG)
     assert not again.ok and "SO-BUG-001" in again.summary
     assert env.call("report_bug", **{**BUG, "actual": "다름"}).data == {"id": "SO-BUG-002"}
@@ -131,6 +131,24 @@ def test_bug_is_recorded_once_with_location(env: Env) -> None:
 def test_incomplete_bug_is_rejected(env: Env, change: dict[str, Any]) -> None:
     assert not env.call("report_bug", **{**BUG, **change}).ok
     assert env.state.bugs == []
+
+
+@pytest.mark.req("R10.1")
+def test_bug_can_only_claim_failing_tests(env: Env) -> None:
+    tests = [{"name": name, "target": "shop.price", "spec_ref": None} for name in ("a", "b")]
+    env.bus.emit("test_written", {"file": "t.py", "kind": "example", "tests": tests})
+    env.bus.emit("test_run", {"outcomes": {"t.py::a": "failed", "t.py::b": "passed"}})
+    refused = env.call("report_bug", **BUG, tests=["t.py::b"])
+    assert not refused.ok and "t.py::a" in refused.summary
+    assert env.call("report_bug", **BUG).data["unhandled_failures"] == ["t.py::a"]
+    assert env.call("report_bug", **BUG, tests=["t.py::a"]).data == {"id": "SO-BUG-001"}
+    assert len(env.state.bugs) == 1 and env.state.unhandled_failures == []
+    assert not env.call("report_bug", **BUG, tests=["t.py::a"]).ok
+    # 보고한 뒤 테스트를 바꾸면 다시 보고해야 하고, 버그는 늘지 않는다
+    env.bus.emit("test_written", {"file": "t.py", "kind": "example", "tests": tests})
+    assert env.state.unhandled_failures == ["t.py::a"]
+    assert env.call("report_bug", **BUG, tests=["t.py::a"]).ok
+    assert len(env.state.bugs) == 1 and env.state.bugs[0]["tests"] == ["t.py::a"]
 
 
 def test_wrong_location_suggests_names(env: Env) -> None:

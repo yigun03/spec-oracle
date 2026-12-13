@@ -389,3 +389,32 @@ def test_inflated_partial_coverage_does_not_hide_progress() -> None:
     assert state.should_stop("single") is None
     bus.emit("budget_update", state.budget_after("single", 1))
     assert state.should_stop("single") == "no_progress"
+
+
+@pytest.mark.req("R14.1")
+@pytest.mark.parametrize("verdict", ["SUSPECTED_BUG", "INCONCLUSIVE", "TEST_ERROR"])
+def test_verdicts_decide_whether_failure_is_handled(verdict: str) -> None:
+    """분리 모드: xfail이 되는 판정은 처리한 것이고, TEST_ERROR는 고칠 때까지 남는다."""
+    bus, state = EventBus("r"), RunState()
+    state.bind(bus)
+    bus.emit("phase_changed", {"to": "TEST_LOOP"})
+    tests = [{"name": "a", "target": "m.f", "spec_ref": "m.f#E1"}]
+    bus.emit("test_written", {"file": "t.py", "kind": "example", "tests": tests})
+    bus.emit("test_run", {"outcomes": {"t.py::a": "failed"}})
+    bus.emit("coverage_update", {"total_line": 1.0})
+    assert state.should_stop("test") is None
+    bus.emit("verdict", {"test": "t.py::a", "spec_ref": "m.f#E1", "verdict": verdict})
+    expected = None if verdict == "TEST_ERROR" else "coverage_target"
+    assert state.should_stop("test") == expected
+
+
+@pytest.mark.req("R14.1")
+def test_updating_a_bug_is_not_progress() -> None:
+    bus, state = EventBus("r"), RunState(RunLimits(no_progress_limit=2))
+    state.bind(bus)
+    bus.emit("phase_changed", {"to": "TEST_LOOP"})
+    for tests in ([], ["t.py::a"]):
+        bus.emit("bug_reported", {"id": "SO-BUG-001", "tests": tests})
+        bus.emit("budget_update", state.budget_after("single", 1))
+    assert state.bugs == [{"id": "SO-BUG-001", "tests": ["t.py::a"]}]
+    assert state.should_stop("single") == "no_progress"
