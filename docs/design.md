@@ -307,6 +307,16 @@ class LLMClient(Protocol):
 - `CachedLLM`: 개발용 래퍼. 요청 해시 → 응답을 `.llm_cache/`에 저장해 같은 요청을 다시 보내지 않는다 (`SO_LLM_CACHE=true`).
 - (확장) `OllamaClient`: 로컬 모델. 완전 무료·오프라인이지만 function calling 품질이 낮을 수 있어 기본값으로 쓰지 않는다.
 
+**구현 메모 (tasks 3.4, `agent/llm.py`)**
+- **메시지**: `Message(role, text, tool_calls, tool_outputs, raw)`. `raw`는 공급자가 준 원래 응답이고 **그 공급자의 클라이언트만** 읽는다. Gemini는 도구 호출에 붙은 서명(`thought_signature`)을 다음 요청에 그대로 돌려받아야 해서, 자기 응답이면 내부 모델에서 다시 만들지 않고 `raw`를 그대로 보낸다. 다른 공급자의 `raw`는 무시하고 내부 모델로 만든다.
+- **비용 0**: 환경변수 때문에 유료인 Vertex AI로 넘어가지 않도록 `vertexai=False`를 명시한다. SDK의 자동 함수 호출과 자동 재시도는 끈다. 보낸 요청 수를 정확히 세기 위해서다.
+- **분당 한도**: 최근 60초에 보낸 요청이 `SO_LLM_RPM`개면 자리가 날 때까지 기다린다.
+- **재시도**: 429, 5xx, 네트워크 오류는 2초부터 두 배씩(최대 60초) 기다리며 모두 6번까지 시도한다. 429 응답에 권장 대기 시간이 있으면 더 긴 쪽을 따른다. 그 밖의 오류(키·모델 이름·요청 형식)는 바로 `LLMError`다. 기다릴 때마다 `llm_wait`를 낸다(§13).
+- **일일 한도**: 요청 수를 `runs/llm_usage.json`에 태평양 시간 날짜와 함께 적는다. 한도는 런이 아니라 프로젝트 단위로 걸리므로 런이 바뀌어도 이어서 센다. 재시도도 한 번씩 센다. `SO_LLM_DAILY_REQUEST_LIMIT`에 닿았거나 429가 일일 한도 초과라고 알리면 기다리지 않고 `DailyQuotaError`를 던진다. 모델별이 아니라 전체 합계로 세므로 실제 한도보다 먼저 멈출 수 있다. 여러 런을 동시에 돌리면 덜 셀 수 있다.
+- **캐시**: 키는 모델·시스템 프롬프트·도구·메시지(`raw` 제외)의 해시다. 캐시로 답하면 요청 수는 0이고 토큰은 원래 값 그대로 센다. 예산과 종료 조건이 실제 런과 같게 움직이도록 하기 위해서다. 같은 요청에 늘 같은 답이 나오므로 비교 실험(§19)에는 쓰지 않는다. 실행할 때마다 달라지는 값이 요청에 들어가면 캐시가 쓸모없어지므로, `run_tests`는 10초 이상 걸렸을 때만 소요 시간을 적는다.
+- **기록**: `LoggedLLM`이 가장 바깥에서 요청·응답·오류를 `llm_log.jsonl`에 한 줄씩 남긴다(N5). 캐시로 답한 것도 남는다. API 키는 요청 본문에 들어가지 않고, 오류 문구에서도 지운다.
+- **빈 응답**: 안전 필터나 잘못된 함수 호출로 내용이 없으면 `stop_reason`에 이유를 담아 돌려준다. 다음 행동은 루프가 정한다.
+
 ## 8. 스펙 형식
 
 `specs/<module>.json` — `SpecStore`가 Pydantic으로 검증한다.
@@ -594,7 +604,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `mutation_summary` | `total`, `killed`, `survived`, `score`, `score_by_kind` |
 | `bug_reported` | `id`, `location`, `expected`, `actual`, `evidence`, `repro` |
 | `budget_update` | `tokens_by_agent`, `iterations_by_agent`, `requests_today` |
-| `llm_wait` | `seconds`, `reason` (`rpm` \| `429`) — 무료 등급 한도로 대기 중임을 UI에 표시 |
+| `llm_wait` | `seconds`, `reason` (`rpm` \| `429` \| `server`) — 무료 등급 한도나 서버 오류로 대기 중임을 UI에 표시 |
 | `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop`), `report` |
 
 EventBus: `emit()` → `events.jsonl` append + WebSocket 브로드캐스트. 리플레이는 JSONL을 `ts` 간격 / 속도만큼 sleep하며 같은 WS로 흘려보낸다.

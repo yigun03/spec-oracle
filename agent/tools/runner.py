@@ -33,6 +33,7 @@ TRACEBACK_LINES = 15  # design §7
 MAX_MESSAGE_CHARS = 500
 MAX_COUNTEREXAMPLE_CHARS = 2000
 MAX_REPORTED_FAILURES = 10
+SLOW_RUN_SEC = 10  # 매번 달라지는 시간을 늘 적으면 같은 요청이 되지 않아 LLM 캐시가 쓸모없다 (§7.1)
 FINISHED_EXIT_CODES = (0, 1, 5)  # 5: 통과·실패한 테스트가 없다 (모두 건너뛴 경우 포함)
 # 대상의 설정에서 옮겨 오는 항목. 나머지는 결과를 왜곡하거나 실행을 막을 수 있어 버린다.
 KEPT_OPTIONS = ("pythonpath", "asyncio_mode")
@@ -586,7 +587,9 @@ def report_result(report: TestReport) -> ToolResult:
     if report.count("xpassed"):
         data["xpassed"] = sorted(t for t, o in report.outcomes.items() if o == "xpassed")
     summary = ", ".join(parts) or "수집하지 못한 파일이 있다"
-    return ToolResult(ok=True, summary=f"{summary} ({report.duration_sec:.1f}초)", data=data)
+    if report.duration_sec >= SLOW_RUN_SEC:
+        summary += f" ({report.duration_sec:.0f}초)"
+    return ToolResult(ok=True, summary=summary, data=data)
 
 
 def register_runner_tools(
