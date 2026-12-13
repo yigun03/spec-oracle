@@ -40,7 +40,7 @@
 - [x] 3.2 [MVP] `state.py`: `RunState` (phase, 커버리지, 테스트 레지스트리, 버그, 역할별 토큰·이터레이션, 테스트별 수정 횟수)
 - [x] 3.3 [MVP] `tools/registry.py`: 역할별 도구 등록, 공급자 중립 `ToolSpec`(Pydantic → JSON Schema), 디스패치, 예외 → `ToolResult(ok=False)`
 - [x] 3.4 [MVP] `llm.py`: `LLMClient` 인터페이스, `GeminiClient`(function calling 변환, RPM 스로틀, 429 백오프, 일일 요청 카운터, `llm_wait` 이벤트), `ScriptedLLM`, `CachedLLM`, 역할별 토큰 집계, `llm_log.jsonl` (N5, N7, N8, §7.1)
-- [ ] 3.5 [MVP] `roles.py` + `loop.py`: `AgentRole`, 역할 공통 `AgentLoop` (§7)
+- [x] 3.5 [MVP] `roles.py` + `loop.py`: `AgentRole`, 역할 공통 `AgentLoop` (§7)
 - [ ] 3.6 [MVP] `prompts/single_agent.md`, `report_bug`, `finish`
 - [ ] 3.7 [MVP] `orchestrator.py` 최소 버전: SETUP → ANALYZE → TEST_LOOP(single) → REPORT, 종료 조건 (R14)
 - [ ] 3.8 [MVP] `cli.py`: `python -m agent.cli demo_targets/shopcalc --mode single`

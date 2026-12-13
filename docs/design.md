@@ -293,6 +293,16 @@ class AgentLoop:
   - `no_progress`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 마지막으로 라인 커버리지가 최고치를 넘거나 버그가 보고된 뒤 TestAgent·단일 에이전트 이터레이션이 `SO_NO_PROGRESS_LIMIT`번 지남
   - `user_stop`은 서버의 중지 요청을 Orchestrator가 `run_finished`로 발행하는 것으로 처리한다 (7.3).
 
+**구현 메모 — 루프 (tasks 3.5, `agent/loop.py`, `agent/roles.py`)**
+- **`AgentRole(name, system_prompt, max_iterations, nudge)`**: 도구 세트는 여기 두지 않는다. 역할 이름으로 `ToolRegistry`가 정한다(§11). `max_iterations`는 루프 하나의 상한이고(Judge용, 없으면 `None`), 런 전체 상한은 `RunState.should_stop`이 본다. `nudge(state)`는 도구를 부르지 않고 말만 했을 때 보낼 다음 지시이며, 할 일이 없으면 `None`을 돌려준다.
+- **`AgentOutcome(ended_by, result, stop_reason, error, iterations)`**: `ended_by`는 `terminal`(finish·submit_verdict 성공), `stopped`(종료 조건, 사유는 `stop_reason`), `idle`(nudge가 없음), `iteration_cap`(루프 상한), `llm_error`. 루프는 예외를 밖으로 던지지 않는다.
+- **종료 조건은 LLM을 부르기 직전마다 본다.** 한 응답에 도구 호출이 여러 개면 순서대로 모두 실행하되, 종료 도구가 성공하면 나머지는 실행하지 않는다. 호출 하나하나가 아니라 응답 하나가 이터레이션 1회다.
+- **목표 달성 확인**: 부분 실행은 앞선 커버리지에 합쳐지므로, 고치거나 지운 테스트의 몫이 남아 실제보다 높을 수 있다. `coverage_target`으로 끝내기 전에 `confirm_target`(Orchestrator가 준다)을 불러 전체 실행으로 다시 잰다. 목표에 못 미치면 잰 값을 알려주고 계속한다.
+- **예산**: 호출이 끝날 때마다 `budget_update`를 발행한다. 실패한 호출도 보낸 요청 수는 더하고, 이터레이션은 더하지 않는다. 클라이언트가 오늘의 요청 수를 세고 있으면 그 값을 쓴다(날짜가 바뀌면 0부터).
+- **이유 말하기 (R16.3)**: 글 없이 도구만 부르면 다음 차례에 "먼저 이유를 말하라"고 알린다. 강제로 막지는 않는다.
+- **빈 응답**: `stop_reason`이 있고 도구 호출이 없으면 nudge에 그 이유를 덧붙인다.
+- **압축**: 대화 길이(글자 수)가 `COMPACT_CHARS`(6만)를 넘으면 최근 도구 결과 4차례를 뺀 나머지 도구 결과에서 `data`를 빼고 요약 한 줄만 남긴다. 그래도 넘으면 긴 도구 입력도 줄일 수 있지만, Gemini의 서명이 붙은 응답을 고치면 거부될 수 있어 에이전트의 말과 호출은 건드리지 않는다. 처음 압축할 때와 새로 줄어든 결과가 있을 때마다 `state_digest`(커버리지, 테스트 현황, 버그)를 글로 덧붙인다.
+
 ### 7.1 LLM 클라이언트 (공급자 중립)
 
 ```python
