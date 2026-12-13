@@ -374,3 +374,18 @@ def test_limits_come_from_settings() -> None:
     assert limits.max_iter_test == 12
     assert limits.daily_request_limit == 50
     assert limits.target_line_coverage == settings.target_line_coverage
+
+
+@pytest.mark.req("R14.1")
+def test_inflated_partial_coverage_does_not_hide_progress() -> None:
+    """부분 실행으로 부풀려진 값 뒤에 전체 값이 나오면, 이후 개선은 그 값과 비교한다."""
+    bus, state = EventBus("r"), RunState(RunLimits(no_progress_limit=2, target_line_coverage=1.0))
+    state.bind(bus)
+    bus.emit("phase_changed", {"to": "TEST_LOOP"})
+    steps = [(0.5, True), (0.9, False), (0.5, True), (0.6, True), (0.6, True)]
+    for line, complete in steps:
+        bus.emit("budget_update", state.budget_after("single", 1))
+        bus.emit("coverage_update", {"total_line": line, "complete": complete})
+    assert state.should_stop("single") is None
+    bus.emit("budget_update", state.budget_after("single", 1))
+    assert state.should_stop("single") == "no_progress"

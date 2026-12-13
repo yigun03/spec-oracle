@@ -24,7 +24,13 @@ from pydantic import BaseModel, Field
 from agent.events import AgentName, EventBus
 from agent.sandbox import RunResult, Sandbox
 from agent.state import TestOutcome
-from agent.tools.coverage import CoverageCollector, coverage_summary, emit_coverage
+from agent.tools.analyzer import ProjectAnalysis
+from agent.tools.coverage import (
+    CoverageCollector,
+    CoverageReport,
+    coverage_summary,
+    emit_coverage,
+)
 from agent.tools.fs import GENERATED_DIR, PathError, TestKind, list_test_names, safe_path
 from agent.tools.registry import Tool, ToolInput, ToolRegistry, ToolResult
 
@@ -330,6 +336,9 @@ def _kind_of(test: str) -> str:
 class PytestRunner:
     """샌드박스에서 생성 테스트를 실행한다."""
 
+    import_mode = "importlib"
+    subdir = REPORTS_DIR
+
     def __init__(
         self,
         sandbox: Sandbox,
@@ -347,7 +356,7 @@ class PytestRunner:
     @property
     def reports_dir(self) -> Path:
         """결과 파일을 두는 곳. 워크스페이스 밖이라 에이전트가 쓸 수 없다."""
-        return self.sandbox.run_dir / REPORTS_DIR
+        return self.sandbox.run_dir / self.subdir
 
     def run(self, targets: Sequence[str], timeout: float | None = None) -> TestReport:
         """`targets`(워크스페이스 기준 경로나 node id)를 실행하고 결과를 돌려준다.
@@ -383,7 +392,7 @@ class PytestRunner:
             f"--confcutdir={self.sandbox.workspace}",
             "-c",
             str(self._config_file()),
-            "--import-mode=importlib",
+            f"--import-mode={self.import_mode}",
             "--continue-on-collection-errors",
             "-p",
             "no:cacheprovider",
@@ -392,6 +401,7 @@ class PytestRunner:
             "--tb=short",
             "--color=no",
             f"--junitxml={junit}",
+            f"--basetemp={self.reports_dir / 'tmp'}",
             *seed_option,
             *targets,
         ]
@@ -429,6 +439,59 @@ class PytestRunner:
         tail = "\n".join(output.splitlines()[-TRACEBACK_LINES:])
         text = f"pytest가 비정상 종료했다 (코드 {result.returncode})\n{tail}"
         return _strip_workspace(text, self.sandbox.workspace)
+
+
+class BaselineReport(BaseModel):
+    """대상의 기존 테스트를 실행한 결과 (R1.4)."""
+
+    tests: int = 0
+    failed: int = 0
+    coverage: CoverageReport | None = None
+    error: str | None = None  # 커버리지를 재지 못한 이유
+
+    def event_data(self) -> dict[str, Any]:
+        """`baseline`을 단 `coverage_update` 데이터. 기존 테스트가 없으면 0이다."""
+        measured = self.coverage or CoverageReport(total_line=0.0, total_branch=0.0)
+        data = measured.event_data()
+        return {**data, "baseline": True, "tests": self.tests, "failed": self.failed}
+
+
+def find_existing_tests(workspace: Path) -> list[str]:
+    """대상 프로젝트에 원래 있던 테스트 파일 (워크스페이스 기준 경로)."""
+    found = []
+    for path in sorted({*workspace.rglob("test_*.py"), *workspace.rglob("*_test.py")}):
+        rel = path.relative_to(workspace)
+        hidden = any(part.startswith(".") or part == "node_modules" for part in rel.parts)
+        if not hidden and not rel.is_relative_to(GENERATED_DIR):
+            found.append(rel.as_posix())
+    return found
+
+
+class BaselineRunner(PytestRunner):
+    """기존 테스트로 시작 커버리지를 잰다. 생성 테스트의 결과와 섞이지 않게 폴더를 나눈다."""
+
+    import_mode = "prepend"  # 기존 테스트는 pytest 기본 방식으로 서로를 import할 수 있다
+    subdir = f"{REPORTS_DIR}/baseline"
+
+    def measure(self, analysis: ProjectAnalysis) -> BaselineReport:
+        """실행하고 잰다. 실패하는 테스트가 있어도 커버리지는 남는다."""
+        files = find_existing_tests(self.sandbox.workspace)
+        if not files:
+            return BaselineReport()
+        self.coverage = CoverageCollector(self.sandbox, analysis, self.python, self.subdir)
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        junit = self.reports_dir / "junit.xml"
+        result = self.sandbox.run(self.command(files, junit), self.timeout)
+        report = self._report(result, junit)
+        if not report.ok:
+            return BaselineReport(error=report.error)
+        error = self.coverage.collect(full=True)
+        return BaselineReport(
+            tests=len(report.outcomes),
+            failed=report.count("failed", "error"),
+            coverage=self.coverage.latest,
+            error=error,
+        )
 
 
 def build_pytest_ini(workspace: Path) -> str:
@@ -592,6 +655,19 @@ def report_result(report: TestReport) -> ToolResult:
     return ToolResult(ok=True, summary=summary, data=data)
 
 
+def publish_run(runner: PytestRunner, bus: EventBus, report: TestReport) -> str:
+    """실행 결과를 이벤트로 남기고 커버리지 요약을 돌려준다. 실행에 실패했으면 남기지 않는다."""
+    if not report.ok:
+        return ""
+    bus.emit("test_run", report.event_data())
+    if runner.coverage is None:
+        return ""
+    if report.coverage_error is not None or runner.coverage.latest is None:
+        return f"커버리지 측정 실패: {report.coverage_error}"
+    emit_coverage(bus, runner.coverage.latest)
+    return coverage_summary(runner.coverage.latest)
+
+
 def register_runner_tools(
     registry: ToolRegistry,
     runner: PytestRunner,
@@ -609,17 +685,9 @@ def register_runner_tools(
         except PathError as exc:
             return ToolResult.fail(str(exc))
         report = await asyncio.to_thread(runner.run, targets)
-        if report.ok:
-            bus.emit("test_run", report.event_data())
+        note = publish_run(runner, bus, report)
         result = report_result(report)
-        if runner.coverage is None or not report.ok:
-            return result
-        if report.coverage_error is not None or runner.coverage.latest is None:
-            note = f"커버리지 측정 실패: {report.coverage_error}"
-        else:
-            emit_coverage(bus, runner.coverage.latest)
-            note = coverage_summary(runner.coverage.latest)
-        return result.model_copy(update={"summary": f"{result.summary}. {note}"})
+        return result.model_copy(update={"summary": f"{result.summary}. {note}"} if note else {})
 
     registry.register(
         Tool(

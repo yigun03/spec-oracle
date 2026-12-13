@@ -220,8 +220,8 @@ SETUP ─▶ ANALYZE ─▶ SPEC ─▶ TEST_LOOP ─────────▶
 
 | 단계 | 담당 | 내용 |
 |---|---|---|
-| SETUP | 시스템 | 복사, venv, 의존성 설치, baseline 측정 |
-| ANALYZE | 시스템 | AST 분석, 공개 인터페이스 뷰, 코드 지도 데이터 |
+| SETUP | 시스템 | 복사, venv, 의존성 설치 |
+| ANALYZE | 시스템 | AST 분석, 공개 인터페이스 뷰, 코드 지도 데이터, 문서 탐지, baseline 측정(어느 파일이 소스인지 분석 결과가 있어야 잴 수 있어 SETUP에서 옮겼다) |
 | SPEC | SpecAgent | 모듈을 스스로 골라 읽고 함수별 스펙 제출. 모든 공개 함수를 다루거나 이터레이션 상한(`SO_MAX_ITER_SPEC_PER_MODULE` × 모듈 수, 전체 합계)에 도달하면 종료. 모듈별 배분은 에이전트가 정한다 |
 | TEST_LOOP | TestAgent (+ Judge) | 테스트 작성 → 실행 → 실패 처리 → 커버리지 확인 반복. 판정이 필요하면 `request_verdict` |
 | MUTATION | 시스템 (엔진) | 뮤턴트 생성·실행 |
@@ -231,6 +231,24 @@ SETUP ─▶ ANALYZE ─▶ SPEC ─▶ TEST_LOOP ─────────▶
 **판정 중계**: TestAgent가 `request_verdict(test_id)`를 호출하면 Orchestrator가 Judge용 `AgentLoop`를 새로 띄우고(짧은 루프, 최대 6 이터레이션), Judge가 `submit_verdict`를 호출하면 그 결과를 TestAgent의 도구 결과로 돌려준다. Judge는 판정마다 새 대화로 시작해 이전 판정에 끌려가지 않게 한다. Judge 루프가 끝나면 Orchestrator가 `agent_switched(agent=test)`를 다시 발행해 UI의 현재 에이전트 표시를 되돌린다.
 
 **단일 모드 (R17)**: SPEC 단계와 Judge를 건너뛴다. `single_agent` 역할 하나가 구현을 보고 기대값을 직접 정하며, 실패 원인도 스스로 판단해 `report_bug`로 보고한다. 나머지(뮤테이션, 리포트, 이벤트)는 같다.
+
+**구현 메모 (tasks 3.7, `agent/orchestrator.py`)**
+- **지금 되는 것**: 단일 모드의 SETUP → ANALYZE → TEST_LOOP → REPORT → DONE. 분리 모드는 4.4부터 더하고 그전에는 시작할 때 거부한다. MUTATION·HARDEN은 Phase 6에서 더한다.
+- **종료 사유 (R14.2)**: R14.1의 조건에 더해, 조건이 아니어도 런이 끝나는 경우를 구분해 기록한다.
+  - `agent_finished`: 에이전트가 `finish`를 불렀다
+  - `setup_failed`: 의존성 설치에 실패했거나 분석할 함수가 없다. 설치 로그의 끝부분을 `error`에 담는다(R1.3). 에이전트는 시작하지 않는다
+  - `llm_error`: LLM을 부를 수 없다(키·모델 이름 오류, 재시도 실패)
+  - `error`: 예상하지 못한 내부 오류
+- **어떻게 끝나든 리포트를 남긴다.** 위의 모든 경우에 REPORT를 거쳐 `run_finished`를 마지막 이벤트로 낸다. `run_finished`가 없으면 UI와 리플레이가 런이 끝났는지 알 수 없다. 프로세스가 강제로 죽은 경우만 예외다.
+- **기준 커버리지 (R1.4)**: 대상의 기존 테스트(`test_*.py`, `*_test.py`)를 따로 실행해 `baseline: true`를 단 `coverage_update`로 남긴다. 이 값은 시작점 기록일 뿐 현재 커버리지, 목표 달성, 개선 없음 판단에 쓰지 않는다. 이후 커버리지는 생성한 테스트만으로 잰다. 둘을 섞으면 에이전트가 만든 테스트의 몫을 알 수 없다. 기존 테스트가 없으면 0이다. 기존 테스트가 실패하거나 실행되지 않아도 런은 계속하고 이유를 리포트에 적는다. 기존 테스트끼리 서로 import할 수 있게 `--import-mode`는 pytest 기본값(`prepend`)을 쓴다.
+- **목표 달성 확인**: 마지막 측정이 부분 실행이면 전체를 다시 실행해 목표에 닿았는지 확인한다(§7). 전체 실행에 실패하면 마지막 값을 믿고 끝낸다. 전체 실행 결과가 누적값보다 낮으면 개선 없음의 기준이 되는 최고치도 그 값으로 낮춘다. 부풀려진 값과 비교하면 실제로 나아져도 개선 없음이 된다.
+- **대상에 있던 `tests/generated/`**는 복사하지 않고 리포트에 적는다. SpecOracle이 만든 테스트를 넣어 둔 프로젝트를 다시 돌리면, 앞선 테스트가 이번 에이전트의 몫으로 잡혀 바로 목표 달성이 되기 때문이다.
+- **최종 수치**: REPORT에서 생성한 테스트 전체를 한 번 더 실행해 커버리지를 새로 잰다(§11). 이 실행이 실패하면 마지막 값을 쓰고 이유를 적는다.
+- **중지**: 실행 중인 태스크가 취소되면(CLI의 Ctrl+C, 7.3의 중지 버튼) 돌고 있는 subprocess를 죽이고 `user_stop`으로 끝낸다. 최종 실행은 하지 않는다.
+- **첫 메시지**: 프로젝트 규모, 탐지된 문서 목록, 기준 커버리지. 어떤 함수부터 볼지는 알려주지 않는다(§3).
+- **`report.json`**: 3.7에서는 종료 사유, 시작·종료 커버리지, 테스트 수, 버그, 토큰·이터레이션, 소요·대기 시간, 원본 불변 여부만 담는다. 나머지(R15.1)는 9.1이다. 원본이 바뀌었으면 바뀐 파일을 적는다.
+- **한계**: 부분 실행으로 부풀려진 값과 전체 실행 값이 번갈아 나오면 실제로 나아지지 않아도 진전으로 세어 개선 없음 종료가 늦어질 수 있다(이터레이션 상한이 막는다). 런 태스크가 시작되기도 전에 취소되면 아무 기록도 남지 않는다. 중지 버튼(7.3)에서 다룬다. 실행한 테스트가 워크스페이스의 소스를 바꾸는 것은 아직 알아채지 못한다(6.2의 해시 검증에서 다룬다).
+- **경로**: 이벤트와 리포트에는 런 디렉토리의 절대 경로를 남기지 않는다. 녹화한 런을 공개할 수 있기 때문이다.
 
 ## 7. 에이전트 루프 (역할 공통)
 
@@ -292,7 +310,7 @@ class AgentLoop:
   - `max_iterations`: SpecAgent는 전체 합계 ≥ `SO_MAX_ITER_SPEC_PER_MODULE` × 모듈 수(`project_analyzed`의 파일 수, 0이면 1), TestAgent·단일 에이전트는 ≥ `SO_MAX_ITER_TEST`. Judge는 판정마다 루프 자체의 상한(`SO_MAX_ITER_JUDGE`)만 쓴다.
   - `coverage_target`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 라인 커버리지 ≥ 목표
   - `no_progress`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 마지막으로 라인 커버리지가 최고치를 넘거나 버그가 보고된 뒤 TestAgent·단일 에이전트 이터레이션이 `SO_NO_PROGRESS_LIMIT`번 지남
-  - `user_stop`은 서버의 중지 요청을 Orchestrator가 `run_finished`로 발행하는 것으로 처리한다 (7.3).
+  - `user_stop`은 서버의 중지 요청(7.3)이나 Ctrl+C로 런 태스크가 취소되면 Orchestrator가 기록한다 (§6).
 
 **구현 메모 — 루프 (tasks 3.5, `agent/loop.py`, `agent/roles.py`)**
 - **`AgentRole(name, system_prompt, max_iterations, nudge)`**: 도구 세트는 여기 두지 않는다. 역할 이름으로 `ToolRegistry`가 정한다(§11). `max_iterations`는 루프 하나의 상한이고(Judge용, 없으면 `None`), 런 전체 상한은 `RunState.should_stop`이 본다. `nudge(state)`는 도구를 부르지 않고 말만 했을 때 보낼 다음 지시이며, 할 일이 없으면 `None`을 돌려준다.
@@ -555,6 +573,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 - **xfail 집계**: JUnit의 `pytest.xfail`은 `xfailed`, `[XPASS(strict)]` 실패와 출력 요약의 `XPASS`는 `xpassed`로 센다.
 - **수집 실패**: import 오류 등으로 파일을 못 읽으면 그 파일의 모든 테스트를 `error`로 표시하고, 다른 파일은 계속 실행한다. `importorskip` 등으로 파일 전체를 건너뛰면 모두 `skipped`다.
 - **실행되지 않은 테스트**: 실행 대상에 있는데 결과가 없는 테스트는 `not_run`으로 요약에 알린다. 대상의 `conftest.py`가 빼거나 도중에 `pytest.exit()`로 끝난 경우다. 통과한 것으로 오해하지 않게 하기 위해서다.
+- **임시 폴더**: `tmp_path`가 만드는 경로에는 사용자 이름과 매번 바뀌는 번호가 들어간다. `--basetemp`를 `reports/` 아래로 고정해 기록에 개인 정보가 남거나 LLM 캐시(§7.1)가 깨지지 않게 한다.
 - **미등록 테스트**: 실행됐지만 파일의 테스트 목록(`list_test_names`)에 없는 ID는 `unregistered`로 알린다(2.2의 정적 검사를 피한 경우).
 - **실행 자체의 실패**: 타임아웃, 비정상 종료, 설정 오류, 실행할 테스트 없음은 `ok=False`이고 `test_run`을 발행하지 않는다(테스트 상태를 바꾸지 않는다). 타임아웃이면 마지막으로 시작한 테스트를 알려준다.
 - **도구 `run_tests`**: `paths`(파일·폴더·node id)와 `kind` 중 하나만 받고, 둘 다 없으면 전부 실행한다. 대상은 `tests/generated/` 안으로 제한한다. 이벤트 루프를 막지 않도록 별도 스레드에서 실행한다. 실패는 한 번에 10건까지 자세히 돌려준다. 출력의 런 디렉토리 절대 경로는 지운다. 대상의 기존 테스트로 재는 baseline(R1.4)은 3.7에서 다룬다.
@@ -614,7 +633,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `test_written` | `file`, `kind`, `tests: [{name, target, spec_ref, changed?}]` — `name`은 클래스 안 테스트면 `Class::name` |
 | `test_run` | `passed`, `failed`, `xfailed`, `failures: [{test, kind, message, counterexample?}]`, `outcomes?: {test_id: passed \| failed \| error \| xfailed \| xpassed \| skipped}` |
 | `property_result` | `test`, `kind`, `examples_tried`, `falsified`, `counterexample?` |
-| `coverage_update` | `total_line`, `total_branch`, `functions: {name: pct}`, `files: {path: {covered, missing}}` |
+| `coverage_update` | `total_line`, `total_branch`, `functions: {name: pct}`, `files: {path: {covered, missing}}`, `baseline?`(기존 테스트로 잰 시작점이면 true. 이때 `tests`, `failed`도 있다), `complete`(전체 실행으로 잰 값이면 true, 부분 실행을 합친 값이면 false) |
 | `verdict_requested` | `test`, `spec_ref` |
 | `verdict` | `test`, `spec_ref`, `verdict`, `spec_says`, `actual`, `reasoning`, `evidence_quotes` |
 | `spec_invalidated` | `spec_ref`, `reason` |
@@ -623,7 +642,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `bug_reported` | `id`, `location`, `path`, `expected`, `actual`, `evidence`(목록), `repro` |
 | `budget_update` | `tokens_by_agent`, `iterations_by_agent`, `requests_today` |
 | `llm_wait` | `seconds`, `reason` (`rpm` \| `429` \| `server`) — 무료 등급 한도나 서버 오류로 대기 중임을 UI에 표시 |
-| `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop`), `report` |
+| `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop` \| `agent_finished` \| `setup_failed` \| `llm_error` \| `error`), `report`, `error?` |
 
 EventBus: `emit()` → `events.jsonl` append + WebSocket 브로드캐스트. 리플레이는 JSONL을 `ts` 간격 / 속도만큼 sleep하며 같은 WS로 흘려보낸다.
 - **`phase`·`agent` 기본값**: 생략하면 마지막 `phase_changed`(`data.to`)·`agent_switched`(`data.agent`)의 값을 쓴다. 전환 이벤트 자신은 인자보다 `data`의 값을 따른다. 다른 이벤트에 `agent`를 명시해도 현재 에이전트는 바뀌지 않는다.
@@ -696,7 +715,8 @@ runs/{run_id}/
 
 - `sandbox.run(cmd, timeout)`: `cwd=workspace`, venv의 python, 타임아웃, 환경변수 최소화(API 키 제거).
 - 타임아웃 시 프로세스 그룹 전체 kill.
-- `BUGS.md`, `.env`, `.git/`, `runs/`, `__pycache__/`, 기존 가상환경 디렉토리는 복사 대상에서 제외한다. (`.git`에는 버그를 심은 커밋 기록이 남아 있을 수 있다)
+- `terminate()`: 실행 중인 명령을 모두 죽이고 이후의 실행을 거부한다(런 중지, 3.7).
+- `BUGS.md`, `.env`, `.git/`, `runs/`, `__pycache__/`, 기존 가상환경 디렉토리, 루트의 `tests/generated/`(§6)는 복사 대상에서 제외한다. (`.git`에는 버그를 심은 커밋 기록이 남아 있을 수 있다)
 
 **구현 메모 (tasks 2.1)**
 - **복사 제외 규칙**: 이름이 `BUGS.md`인 파일(대소문자 무시), `.env`·`.env.*` 파일(`.env.example`은 복사), 비밀값이 흔히 들어가는 `.envrc`·`.netrc`·`.pypirc`는 어느 깊이에 있어도 뺀다. `.git`은 디렉토리든 파일(worktree·서브모듈의 `gitdir:` 포인터)이든 뺀다. `runs`, `__pycache__`와 도구 캐시(`.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.ruff_cache`), `*.egg-info` 디렉토리도 뺀다. 가상환경은 이름이 아니라 `pyvenv.cfg`가 있는 디렉토리로 판별한다. 심볼릭 링크는 원본 밖을 가리킬 수 있으므로 복사하지 않는다. 제외한 경로는 `Sandbox.excluded`에 남긴다.

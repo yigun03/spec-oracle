@@ -20,12 +20,12 @@ from typing import Any, Literal, get_args
 from pydantic import BaseModel, Field
 
 from agent.events import AgentName, EventBus
+from agent.sandbox import GENERATED_DIR
 from agent.tools.registry import Tool, ToolInput, ToolRegistry, ToolResult
 
 TestKind = Literal["example", "property", "metamorphic", "characterization"]
 TEST_KINDS: tuple[str, ...] = get_args(TestKind)
 
-GENERATED_DIR = "tests/generated"
 # 어느 깊이에 있어도 에이전트가 쓸 수 없는 파일. 소문자로 비교한다.
 PROTECTED_FILE_NAMES = frozenset({"conftest.py", "xfail.json", "__init__.py"})
 # 소문자만 받는다. 대소문자를 구분하지 않는 파일시스템에서 파일 하나가 ID를 둘 갖지 않게 한다.

@@ -16,7 +16,17 @@ from agent.config import Settings
 from agent.events import AgentName, Event, EventBus, Phase
 
 StopReason = Literal[
-    "coverage_target", "max_iterations", "token_budget", "daily_quota", "no_progress", "user_stop"
+    "coverage_target",
+    "max_iterations",
+    "token_budget",
+    "daily_quota",
+    "no_progress",
+    "user_stop",
+    # 아래는 종료 조건(R14.1)이 아니지만 런이 끝나는 이유다 (design §6)
+    "agent_finished",
+    "setup_failed",
+    "llm_error",
+    "error",
 ]
 TestOutcome = Literal["passed", "failed", "error", "xfailed", "xpassed", "skipped"]
 VerdictKind = Literal["TEST_ERROR", "SPEC_ERROR", "SUSPECTED_BUG", "INCONCLUSIVE"]
@@ -108,6 +118,9 @@ class RunState:
         self.branch_coverage: float | None = None
         self.function_coverage: dict[str, float] = {}
         self.spec_coverage: float | None = None
+        self.baseline_line: float | None = None  # 대상의 기존 테스트로 잰 시작점 (R1.4)
+        self.baseline_branch: float | None = None
+        self.llm_wait_sec = 0.0  # 무료 등급 한도 때문에 기다린 시간
 
         self.tests: dict[str, TestRecord] = {}
         self.invalidated_specs: dict[str, str] = {}  # spec_ref → 이유
@@ -116,6 +129,7 @@ class RunState:
         self.finished_reason: str | None = None
 
         self._best_line: float | None = None
+        self._best_complete = 0.0  # 전체 실행으로 잰 최고치
         self._progress_mark = 0  # 마지막으로 진전이 있었을 때의 테스트 루프 이터레이션
 
     # ------------------------------------------------------------------
@@ -163,11 +177,23 @@ class RunState:
         self.iterations_by_agent = dict(data.get("iterations_by_agent", self.iterations_by_agent))
         self.requests_today = int(data.get("requests_today", self.requests_today))
 
+    def _on_llm_wait(self, event: Event, data: dict[str, Any]) -> None:
+        self.llm_wait_sec += float(data.get("seconds", 0))
+
     def _on_coverage_update(self, event: Event, data: dict[str, Any]) -> None:
+        if data.get("baseline"):  # 시작점은 현재 커버리지나 종료 조건에 섞지 않는다
+            self.baseline_line = data.get("total_line")
+            self.baseline_branch = data.get("total_branch")
+            return
         self.line_coverage = data.get("total_line", self.line_coverage)
         self.branch_coverage = data.get("total_branch", self.branch_coverage)
         self.function_coverage = dict(data.get("functions", self.function_coverage))
         line = self.line_coverage
+        if line is not None and self._best_line is not None and data.get("complete"):
+            # 부분 실행을 합친 값은 부풀려질 수 있다. 전체 실행 값이 더 낮으면 그것이 실제 최고치다
+            self._best_line = min(self._best_line, max(line, self._best_complete))
+        if line is not None and data.get("complete", True):
+            self._best_complete = max(self._best_complete, line)
         if line is not None and (self._best_line is None or line > self._best_line):
             self._best_line = line
             self._progress_mark = self.test_loop_iterations
