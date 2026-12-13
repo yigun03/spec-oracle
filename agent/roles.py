@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent.events import AgentName
-from agent.state import RunState
+from agent.state import RunLimits, RunState
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 
@@ -41,3 +41,21 @@ def load_prompt(name: str, **values: object) -> str:
             raise ValueError(f"{name}.md에 {slot} 자리가 없다")
         text = text.replace(slot, str(value))
     return text
+
+
+def single_role(limits: RunLimits) -> AgentRole:
+    """비교 실험용 단일 에이전트 (R17.1)."""
+    return AgentRole(
+        name="single",
+        system_prompt=load_prompt(
+            "single_agent",
+            target=f"{limits.target_line_coverage:.0%}".removesuffix("%"),
+            no_progress=limits.no_progress_limit,
+        ),
+        nudge=coverage_nudge,
+    )
+
+
+def coverage_nudge(state: RunState) -> str:
+    """테스트 루프에서 말만 하고 도구를 부르지 않았을 때. 무엇을 할지는 정해 주지 않는다."""
+    return "아직 작업이 끝나지 않았다. 다음에 할 일을 도구로 실행하고, 마쳤으면 finish를 불러라."
