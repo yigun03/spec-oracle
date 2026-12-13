@@ -111,6 +111,7 @@ class CoverageReport(BaseModel):
     total_branch: float
     files: dict[str, FileCoverage] = {}
     functions: dict[str, FunctionCoverage] = {}  # qualified_name → 커버리지
+    complete: bool = True  # 전체 실행으로 잰 값인지. 부분 실행을 합친 값은 실제보다 높을 수 있다
     unmeasured: list[str] = []  # coverage가 결과를 내지 못한 소스 파일. 비율에서 빠진다
 
     def function_rates(self) -> dict[str, float]:
@@ -129,6 +130,7 @@ class CoverageReport(BaseModel):
         return {
             "total_line": self.total_line,
             "total_branch": self.total_branch,
+            "complete": self.complete,
             "functions": self.function_rates(),
             "files": {
                 path: {"covered": file.covered, "missing": file.missing}
@@ -273,16 +275,17 @@ class CoverageCollector:
     """실행 명령을 감싸고, 실행이 끝나면 결과를 합쳐 `latest`를 갱신한다."""
 
     def __init__(
-        self, sandbox: Sandbox, analysis: ProjectAnalysis, python: str | Path | None = None
+        self,
+        sandbox: Sandbox,
+        analysis: ProjectAnalysis,
+        python: str | Path | None = None,
+        subdir: str = "reports",
     ) -> None:
+        self._dir = sandbox.run_dir / subdir
         self.sandbox = sandbox
         self.analysis = analysis
         self.python = str(python or sandbox.python)
         self.latest: CoverageReport | None = None
-
-    @property
-    def _dir(self) -> Path:
-        return self.sandbox.run_dir / "reports"
 
     @property
     def _data(self) -> Path:
@@ -329,7 +332,8 @@ class CoverageCollector:
             return f"커버리지를 읽지 못했다: {self._reason(exported)}"
         try:
             raw = json.loads(output.read_text(encoding="utf-8"))
-            self.latest = parse_coverage(raw, self.analysis, self.sandbox.workspace)
+            report = parse_coverage(raw, self.analysis, self.sandbox.workspace)
+            self.latest = report.model_copy(update={"complete": full})
         except (OSError, ValueError, KeyError) as exc:
             return f"커버리지 결과를 해석하지 못했다: {type(exc).__name__}"
         return None

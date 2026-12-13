@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from collections.abc import Sequence
@@ -36,6 +37,7 @@ EXCLUDED_DIR_NAMES = frozenset(
 # 파일 이름은 대소문자를 무시하고 비교한다 (`bugs.md`, `BUGS.MD`도 뺀다).
 EXCLUDED_FILE_NAMES = frozenset({"bugs.md", ".git", ".envrc", ".netrc", ".pypirc"})
 ALLOWED_ENV_FILES = frozenset({".env.example"})
+GENERATED_DIR = "tests/generated"  # 앞선 런이 만든 테스트. 이번 런의 것과 섞이지 않게 뺀다
 TEST_TOOLS = ("pytest", "hypothesis", "coverage")
 
 # 자식 프로세스에 넘기는 환경변수. 여기 없는 변수(API 키 등)는 어떤 이름이든 넘어가지 않는다.
@@ -124,7 +126,8 @@ def collect_files(root: Path) -> tuple[list[Path], list[Path]]:
         current = Path(dirpath)
         kept_dirs = []
         for name in sorted(dirnames):
-            if is_excluded(current / name):
+            rel = (current / name).relative_to(root)
+            if is_excluded(current / name) or rel.as_posix() == GENERATED_DIR:
                 excluded.append((current / name).relative_to(root))
             else:
                 kept_dirs.append(name)
@@ -189,6 +192,9 @@ class Sandbox:
         self.run_dir = run_dir
         self.source = source
         self.excluded = excluded or []
+        self._lock = threading.Lock()
+        self._running: set[subprocess.Popen[bytes]] = set()
+        self._closed = False
 
     @property
     def workspace(self) -> Path:
@@ -261,6 +267,9 @@ class Sandbox:
         if not workdir.is_relative_to(self.workspace.resolve()):
             return RunResult(cmd=args, returncode=None, error="워크스페이스 밖에서는 실행 불가")
 
+        if self._closed:
+            return RunResult(cmd=args, returncode=None, error="런이 중지됐다")
+
         started = time.monotonic()
         try:
             proc = subprocess.Popen(
@@ -280,6 +289,26 @@ class Sandbox:
                 duration_sec=time.monotonic() - started,
             )
 
+        with self._lock:
+            self._running.add(proc)
+            if self._closed:  # 시작하는 사이에 중지됐다
+                _kill_group(proc)
+        try:
+            return self._collect(proc, args, timeout, started)
+        finally:
+            with self._lock:
+                self._running.discard(proc)
+
+    def terminate(self) -> None:
+        """실행 중인 명령을 모두 죽이고 더는 실행하지 않는다. 다른 스레드에서 불러도 된다."""
+        with self._lock:
+            self._closed = True
+            for proc in self._running:
+                _kill_group(proc)
+
+    def _collect(
+        self, proc: subprocess.Popen[bytes], args: list[str], timeout: float, started: float
+    ) -> RunResult:
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:

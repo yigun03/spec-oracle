@@ -42,7 +42,7 @@
 - [x] 3.4 [MVP] `llm.py`: `LLMClient` 인터페이스, `GeminiClient`(function calling 변환, RPM 스로틀, 429 백오프, 일일 요청 카운터, `llm_wait` 이벤트), `ScriptedLLM`, `CachedLLM`, 역할별 토큰 집계, `llm_log.jsonl` (N5, N7, N8, §7.1)
 - [x] 3.5 [MVP] `roles.py` + `loop.py`: `AgentRole`, 역할 공통 `AgentLoop` (§7)
 - [x] 3.6 [MVP] `prompts/single_agent.md`, `report_bug`, `finish`
-- [ ] 3.7 [MVP] `orchestrator.py` 최소 버전: SETUP → ANALYZE → TEST_LOOP(single) → REPORT, 종료 조건 (R14)
+- [x] 3.7 [MVP] `orchestrator.py` 최소 버전: SETUP → ANALYZE → TEST_LOOP(single) → REPORT, 종료 조건 (R14)
 - [ ] 3.8 [MVP] `cli.py`: `python -m agent.cli demo_targets/shopcalc --mode single`
 - [ ] 3.9 가짜 LLM으로 루프 테스트
 - [ ] 3.10 [MVP] 실제 LLM으로 데모 대상 실행, 커버리지 상승과 버그 탐지 결과 기록 ✅ **마일스톤 1: 에이전트가 돈다**
