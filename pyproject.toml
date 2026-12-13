@@ -9,7 +9,7 @@ description = "요구사항 문서를 정답 기준으로 테스트를 만들고
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "google-genai>=1.0",
+    "google-genai>=1.30",
     "pydantic>=2.7",
     "pydantic-settings>=2.7",  # NoDecode
     "fastapi>=0.110",
@@ -17,6 +17,7 @@ dependencies = [
     "coverage>=7.4",
     "pytest>=8",
     "hypothesis>=6.100",
+    "tzdata; sys_platform == 'win32'",  # 일일 한도 초기화 시각(태평양 시간) 계산
 ]
 
 [project.optional-dependencies]
