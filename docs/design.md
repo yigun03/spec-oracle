@@ -241,7 +241,7 @@ SETUP ─▶ ANALYZE ─▶ SPEC ─▶ TEST_LOOP ─────────▶
   - `error`: 예상하지 못한 내부 오류
 - **어떻게 끝나든 리포트를 남긴다.** 위의 모든 경우에 REPORT를 거쳐 `run_finished`를 마지막 이벤트로 낸다. `run_finished`가 없으면 UI와 리플레이가 런이 끝났는지 알 수 없다. 프로세스가 강제로 죽은 경우만 예외다.
 - **기준 커버리지 (R1.4)**: 대상의 기존 테스트(`test_*.py`, `*_test.py`)를 따로 실행해 `baseline: true`를 단 `coverage_update`로 남긴다. 이 값은 시작점 기록일 뿐 현재 커버리지, 목표 달성, 개선 없음 판단에 쓰지 않는다. 이후 커버리지는 생성한 테스트만으로 잰다. 둘을 섞으면 에이전트가 만든 테스트의 몫을 알 수 없다. 기존 테스트가 없으면 0이다. 기존 테스트가 실패하거나 실행되지 않아도 런은 계속하고 이유를 리포트에 적는다. 기존 테스트끼리 서로 import할 수 있게 `--import-mode`는 pytest 기본값(`prepend`)을 쓴다.
-- **목표 달성 확인**: 마지막 측정이 부분 실행이면 전체를 다시 실행해 목표에 닿았는지 확인한다(§7). 전체 실행에 실패하면 마지막 값을 믿고 끝낸다. 전체 실행 결과가 누적값보다 낮으면 개선 없음의 기준이 되는 최고치도 그 값으로 낮춘다. 부풀려진 값과 비교하면 실제로 나아져도 개선 없음이 된다.
+- **목표 달성 확인**: 마지막 측정이 부분 실행이거나 그 뒤에 테스트를 다시 썼으면 전체를 다시 실행해 목표에 닿았는지 확인한다(§7). 전체 실행에 실패하면 마지막 값을 믿고 끝낸다. 전체 실행 결과가 누적값보다 낮으면 개선 없음의 기준이 되는 최고치도 그 값으로 낮춘다. 부풀려진 값과 비교하면 실제로 나아져도 개선 없음이 된다.
 - **대상에 있던 `tests/generated/`**는 복사하지 않고 리포트에 적는다. SpecOracle이 만든 테스트를 넣어 둔 프로젝트를 다시 돌리면, 앞선 테스트가 이번 에이전트의 몫으로 잡혀 바로 목표 달성이 되기 때문이다.
 - **최종 수치**: REPORT에서 생성한 테스트 전체를 한 번 더 실행해 커버리지를 새로 잰다(§11). 이 실행이 실패하면 마지막 값을 쓰고 이유를 적는다.
 - **중지**: 실행 중인 태스크가 취소되면(CLI의 Ctrl+C, 7.3의 중지 버튼) 돌고 있는 subprocess를 죽이고 `user_stop`으로 끝낸다. 최종 실행은 하지 않는다.
@@ -308,7 +308,7 @@ class AgentLoop:
   - `token_budget`: 전체 토큰 ≥ `SO_MAX_TOKENS_BUDGET`
   - `daily_quota`: `requests_today` ≥ `SO_LLM_DAILY_REQUEST_LIMIT` (설정했을 때만)
   - `max_iterations`: SpecAgent는 전체 합계 ≥ `SO_MAX_ITER_SPEC_PER_MODULE` × 모듈 수(`project_analyzed`의 파일 수, 0이면 1), TestAgent·단일 에이전트는 ≥ `SO_MAX_ITER_TEST`. Judge는 판정마다 루프 자체의 상한(`SO_MAX_ITER_JUDGE`)만 쓴다.
-  - `coverage_target`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 라인 커버리지 ≥ 목표
+  - `coverage_target`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 라인 커버리지 ≥ 목표이고 `unhandled_failures`가 비어 있을 때. 실패를 에이전트에게 보여주기도 전에 끝나 찾은 버그를 보고하지 못하는 것을 막는다(2026-12-13 R14.1 변경). `unhandled_failures`는 마지막 실행에서 실패했고, xfail 처리되지 않았고, 버그의 `tests`로 보고되지도 않은 테스트다. 보고한 뒤 내용이 바뀐 테스트는 다시 보고해야 한다. 아직 실행하지 않은 테스트는 여기 들지 않는 대신, 테스트를 쓴 뒤 전체 실행이 없었으면(`tests_unmeasured`) 끝내기 전에 확인 실행을 한다(§6). 끝내 처리하지 못하면 `no_progress`나 이터레이션 상한이 런을 끝낸다
   - `no_progress`: `TEST_LOOP` 단계의 TestAgent·단일 에이전트에만. 마지막으로 라인 커버리지가 최고치를 넘거나 버그가 보고된 뒤 TestAgent·단일 에이전트 이터레이션이 `SO_NO_PROGRESS_LIMIT`번 지남
   - `user_stop`은 서버의 중지 요청(7.3)이나 Ctrl+C로 런 태스크가 취소되면 Orchestrator가 기록한다 (§6).
 
@@ -548,7 +548,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 **구현 메모 — 단일 에이전트 도구 (tasks 3.6, `agent/tools/source_tools.py`, `agent/tools/report.py`)**
 - **`analyze_project(module?)`**: 함수를 우선순위 점수가 높은 순으로 최대 60개 보여주고 나머지 수를 알린다. 점수는 마지막 커버리지로 다시 계산하는 참고 정보다(§3). 나머지는 `module`로 좁혀 본다. 스펙 유무는 4.5에서 더한다.
 - **`get_function_context(qualified_name)`**: 라인 번호가 붙은 소스, 호출하는 함수와 호출되는 함수, 미커버 라인·분기. 호출 관계는 **이름만** 맞춰 찾으므로 같은 이름의 다른 메서드가 섞일 수 있다. 스펙은 4.5에서 더한다.
-- **`report_bug`**: 입력은 `location`, `expected`, `actual`, `evidence`(목록), `repro`. 모두 필수다. `location`은 분석된 함수의 `qualified_name`이어야 한다. 평가(§19)가 위치로 정답지와 맞추기 때문이다. 같은 내용을 다시 보고하면 거부한다(개선 없음 종료를 미루는 데 쓰이지 않게 한다). 단일 모드는 스스로 판단하는 것이 비교 조건이므로(R17.1) 인용을 문서와 대조하지 않는다. 버그 번호는 `SO-BUG-001`부터 매긴다.
+- **`report_bug`**: 입력은 `location`, `expected`, `actual`, `evidence`(목록), `repro`, `tests`(이 버그로 실패하는 테스트 ID 목록). `tests`만 비울 수 있다(테스트 없이 읽다가 찾은 버그). 여기 적힌 실패는 처리한 것으로 본다(§7). 버그 위치와 테스트의 `target`이 다를 수 있어 위치로 짐작하지 않고 에이전트가 직접 지목하게 한다. 실패 중이 아닌 테스트는 거부하고, 남은 실패가 있으면 결과에 알려준다. `location`은 분석된 함수의 `qualified_name`이어야 한다. 평가(§19)가 위치로 정답지와 맞추기 때문이다. 같은 내용을 다시 보고하면 거부한다(개선 없음 종료를 미루는 데 쓰이지 않게 한다). 단 새 `tests`가 있으면 같은 번호로 테스트만 더한 `bug_reported`를 다시 발행하고, 새 버그나 진전으로 세지 않는다. 단일 모드는 스스로 판단하는 것이 비교 조건이므로(R17.1) 인용을 문서와 대조하지 않는다. 버그 번호는 `SO-BUG-001`부터 매긴다.
 - **`finish(summary)`**: 종료 도구. 실패 중인 테스트가 있어도 막지 않는다. 언제 충분한지는 에이전트가 정한다(§3).
 - 단일 모드에서는 보고한 버그를 드러내는 테스트가 실패한 채로 남는다. xfail 처리는 4.7에서 두 모드에 함께 넣는다.
 
@@ -639,7 +639,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `spec_invalidated` | `spec_ref`, `reason` |
 | `mutant_created` / `mutant_result` | `id`, `function`, `line`, `operator`, `diff` / `id`, `status`, `killed_by_kind?` |
 | `mutation_summary` | `total`, `killed`, `survived`, `score`, `score_by_kind` |
-| `bug_reported` | `id`, `location`, `path`, `expected`, `actual`, `evidence`(목록), `repro` |
+| `bug_reported` | `id`, `location`, `path`, `expected`, `actual`, `evidence`(목록), `repro`, `tests?` — 같은 `id`가 다시 오면 앞의 내용을 바꾼다 |
 | `budget_update` | `tokens_by_agent`, `iterations_by_agent`, `requests_today` |
 | `llm_wait` | `seconds`, `reason` (`rpm` \| `429` \| `server`) — 무료 등급 한도나 서버 오류로 대기 중임을 UI에 표시 |
 | `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop` \| `agent_finished` \| `setup_failed` \| `llm_error` \| `error`), `report`, `error?` |

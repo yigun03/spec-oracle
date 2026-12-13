@@ -15,13 +15,17 @@ BUG_KEY = ("location", "expected", "actual")  # 이 값이 모두 같으면 같�
 
 
 class ReportBugInput(ToolInput):
-    """`report_bug` 입력. 모두 비울 수 없다."""
+    """`report_bug` 입력. `tests` 말고는 비울 수 없다."""
 
     location: str = Field(description="버그가 있는 함수의 qualified_name. 예: shop.cart.Cart.total")
     expected: str = Field(description="나와야 하는 동작")
     actual: str = Field(description="실제 동작")
     evidence: list[str] = Field(min_length=1, description="그렇게 판단한 근거")
     repro: str = Field(description="최소 재현 코드 또는 반례")
+
+    tests: list[str] = Field(
+        default=[], description="이 버그 때문에 실패하는 테스트 ID. 적어야 처리한 실패로 본다"
+    )
 
     @field_validator("location", "expected", "actual", "repro")
     @classmethod
@@ -59,13 +63,34 @@ def report_bug(
         similar = sorted(known for known in paths if known.rsplit(".", 1)[-1] == name)
         hint = f" 비슷한 이름: {', '.join(similar)}" if similar else ""
         return ToolResult.fail(f"프로젝트에 없는 함수다: {args.location}.{hint}")
+    failing = {test_id for test_id, record in state.tests.items() if record.failing}
+    wrong = sorted(set(args.tests) - failing)
+    if wrong:
+        listed = ", ".join(sorted(failing)) or "없음"
+        return ToolResult.fail(f"실패 중인 테스트가 아니다: {', '.join(wrong)}. 실패 중: {listed}")
     data = args.model_dump()
     for bug in state.bugs:
         if all(bug.get(key) == data[key] for key in BUG_KEY):
-            return ToolResult.fail(f"이미 보고한 버그다: {bug['id']}")
+            added = [t for t in dict.fromkeys(args.tests) if t not in state.reported_tests]
+            if not added:
+                return ToolResult.fail(f"이미 보고한 버그다: {bug['id']}")
+            bus.emit(
+                "bug_reported",
+                {**bug, "tests": list(dict.fromkeys([*bug.get("tests", []), *added]))},
+            )
+            return _recorded(state, bug["id"], f"{bug['id']}에 테스트 {len(added)}개 연결")
     bug_id = f"SO-BUG-{len(state.bugs) + 1:03}"
     bus.emit("bug_reported", {"id": bug_id, "path": paths[args.location], **data})
-    return ToolResult(ok=True, summary=f"{bug_id} 기록", data={"id": bug_id})
+    return _recorded(state, bug_id, f"{bug_id} 기록")
+
+
+def _recorded(state: RunState, bug_id: str, summary: str) -> ToolResult:
+    data: dict[str, object] = {"id": bug_id}
+    left = state.unhandled_failures
+    if left:
+        summary += f". 아직 처리하지 않은 실패 {len(left)}개"
+        data["unhandled_failures"] = left
+    return ToolResult(ok=True, summary=summary, data=data)
 
 
 def register_report_bug(
