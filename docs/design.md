@@ -165,7 +165,8 @@ spec-oracle/
 │   │   ├── coverage.py      # get_coverage
 │   │   ├── verdict.py       # request_verdict, submit_verdict
 │   │   ├── mutation.py      # 뮤테이션 엔진, run_mutation
-│   │   └── report.py        # finish
+│   │   ├── source_tools.py  # analyze_project, get_function_context 도구
+│   │   └── report.py        # report_bug, finish
 │   ├── sandbox.py
 │   └── cli.py
 ├── server/
@@ -508,7 +509,7 @@ def test_total_unchanged_by_zero_quantity_item(items):
 ### 🧪 TestAgent
 | 도구 | 입력 | 출력 |
 |---|---|---|
-| `analyze_project` | — | 모듈·함수 목록, 분기 수, 커버리지, 스펙 유무, 우선순위 점수(참고용) |
+| `analyze_project` | `module?` | 모듈·함수 목록, 분기 수, 커버리지, 스펙 유무, 우선순위 점수(참고용) |
 | `read_file` | `path`, `start_line?`, `end_line?` | 소스 (라인 번호) |
 | `get_function_context` | `qualified_name` | 함수 소스, 호출 관계, 미커버 라인, 해당 스펙 |
 | `read_spec` | `module` 또는 `qualified_name` | 스펙 항목 (무효화 항목 제외) |
@@ -525,6 +526,13 @@ HARDEN 단계에서는 `list_survived_mutants`가 추가된다.
 
 ### 단일 모드
 TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 추가한다. `write_test_file`의 `spec_ref` 검증과 수정 잠금은 꺼진다.
+
+**구현 메모 — 단일 에이전트 도구 (tasks 3.6, `agent/tools/source_tools.py`, `agent/tools/report.py`)**
+- **`analyze_project(module?)`**: 함수를 우선순위 점수가 높은 순으로 최대 60개 보여주고 나머지 수를 알린다. 점수는 마지막 커버리지로 다시 계산하는 참고 정보다(§3). 나머지는 `module`로 좁혀 본다. 스펙 유무는 4.5에서 더한다.
+- **`get_function_context(qualified_name)`**: 라인 번호가 붙은 소스, 호출하는 함수와 호출되는 함수, 미커버 라인·분기. 호출 관계는 **이름만** 맞춰 찾으므로 같은 이름의 다른 메서드가 섞일 수 있다. 스펙은 4.5에서 더한다.
+- **`report_bug`**: 입력은 `location`, `expected`, `actual`, `evidence`(목록), `repro`. 모두 필수다. `location`은 분석된 함수의 `qualified_name`이어야 한다. 평가(§19)가 위치로 정답지와 맞추기 때문이다. 같은 내용을 다시 보고하면 거부한다(개선 없음 종료를 미루는 데 쓰이지 않게 한다). 단일 모드는 스스로 판단하는 것이 비교 조건이므로(R17.1) 인용을 문서와 대조하지 않는다. 버그 번호는 `SO-BUG-001`부터 매긴다.
+- **`finish(summary)`**: 종료 도구. 실패 중인 테스트가 있어도 막지 않는다. 언제 충분한지는 에이전트가 정한다(§3).
+- 단일 모드에서는 보고한 버그를 드러내는 테스트가 실패한 채로 남는다. xfail 처리는 4.7에서 두 모드에 함께 넣는다.
 
 ### 공통 제약
 - `safe_path()`: 모든 경로를 workspace 기준으로 resolve. 쓰기는 `tests/generated/` 하위만 (R13.3).
@@ -612,7 +620,7 @@ TestAgent 도구에서 `read_spec`, `request_verdict`를 빼고 `report_bug`를 
 | `spec_invalidated` | `spec_ref`, `reason` |
 | `mutant_created` / `mutant_result` | `id`, `function`, `line`, `operator`, `diff` / `id`, `status`, `killed_by_kind?` |
 | `mutation_summary` | `total`, `killed`, `survived`, `score`, `score_by_kind` |
-| `bug_reported` | `id`, `location`, `expected`, `actual`, `evidence`, `repro` |
+| `bug_reported` | `id`, `location`, `path`, `expected`, `actual`, `evidence`(목록), `repro` |
 | `budget_update` | `tokens_by_agent`, `iterations_by_agent`, `requests_today` |
 | `llm_wait` | `seconds`, `reason` (`rpm` \| `429` \| `server`) — 무료 등급 한도나 서버 오류로 대기 중임을 UI에 표시 |
 | `run_finished` | `reason` (`coverage_target` \| `max_iterations` \| `token_budget` \| `daily_quota` \| `no_progress` \| `user_stop`), `report` |
@@ -812,7 +820,7 @@ SO_MIN_QUOTE_CHARS=8
 ```
 
 ### `prompts/single_agent.md`
-비교 실험용. 기존 단일 에이전트 프롬프트: 구현을 읽고 테스트를 작성하며, 실패 시 스스로 원인을 판단해 버그로 보이면 `report_bug`로 보고한다. 기대값 출처에 대한 제한은 두지 않는다. (공정한 비교를 위해 테스트 종류 안내와 작업 방식은 TestAgent와 같게 유지한다)
+비교 실험용. 기존 단일 에이전트 프롬프트: 구현을 읽고 테스트를 작성하며, 실패 시 스스로 원인을 판단해 버그로 보이면 `report_bug`로 보고한다. 기대값 출처에 대한 제한은 두지 않는다. (공정한 비교를 위해 테스트 종류 안내와 작업 방식은 TestAgent와 같게 유지한다) 문서 목록도 첫 메시지로 알려준다. 문서가 있다는 사실을 몰라서 지는 비교가 되지 않게 하기 위해서다. 전문은 파일에 있다(tasks 3.6).
 
 ## 18. 데모 대상 — `demo_targets/shopcalc`
 
