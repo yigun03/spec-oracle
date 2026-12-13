@@ -43,7 +43,7 @@
 - [x] 3.5 [MVP] `roles.py` + `loop.py`: `AgentRole`, 역할 공통 `AgentLoop` (§7)
 - [x] 3.6 [MVP] `prompts/single_agent.md`, `report_bug`, `finish`
 - [x] 3.7 [MVP] `orchestrator.py` 최소 버전: SETUP → ANALYZE → TEST_LOOP(single) → REPORT, 종료 조건 (R14)
-- [ ] 3.8 [MVP] `cli.py`: `python -m agent.cli demo_targets/shopcalc --mode single`
+- [x] 3.8 [MVP] `cli.py`: `python -m agent.cli demo_targets/shopcalc --mode single`
 - [ ] 3.9 가짜 LLM으로 루프 테스트
 - [ ] 3.10 [MVP] 실제 LLM으로 데모 대상 실행, 커버리지 상승과 버그 탐지 결과 기록 ✅ **마일스톤 1: 에이전트가 돈다**
 
